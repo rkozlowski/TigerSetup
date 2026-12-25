@@ -631,6 +631,47 @@ fn a_committed_uninstall_through_the_copy_leaves_nothing_behind() {
     machine.assert_uninstalled(a);
 }
 
+/// An installation that follows an uninstallation at once — a script's, a
+/// deployment tool's — keeps its uninstaller: what still tidies up after the
+/// first run, for as long as its files are held, knows only those files.
+#[test]
+fn an_installation_right_after_an_uninstallation_keeps_its_uninstaller() {
+    let a = &fixture().a;
+    let mut machine = Machine::new("uninstall-then-install");
+    assert_eq!(machine.install(a).exit_code, Some(0));
+    assert_eq!(machine.uninstall_through_the_copy().exit_code, Some(0));
+    // Something still reads a file of the first run, as an antivirus does,
+    // so the tidying is not over before the next installation is.
+    let staging = machine.temp.join("TigerSetup");
+    let held: Vec<fs::File> = fs::read_dir(&staging)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ
+                .open(entry.path())
+                .ok()
+        })
+        .collect();
+    assert!(!held.is_empty(), "the first run left nothing to hold");
+    assert_eq!(machine.install(a).exit_code, Some(0));
+    drop(held);
+    // The tidying looks again each second, and is over when the temporary
+    // files are gone.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while staging.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        machine.uninstaller().is_file(),
+        "the uninstaller was deleted"
+    );
+    assert_eq!(machine.uninstall_through_the_copy().exit_code, Some(0));
+}
+
 /// The same from the installer, with no `--log`: the uninstall's log was
 /// the run's own and goes with it. What was there before and is not
 /// TigerSetup's — a file in the temporary folder, another product's state

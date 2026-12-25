@@ -392,7 +392,9 @@ fn schedule_self_deletion(exe: &Path, origin: &Path, uninstalled: bool) {
     let aside = tigersetup_engine::origin_aside_path(exe);
     let mut files = vec![aside, exe.to_path_buf()];
     let mut directories = Vec::new();
-    if uninstalled {
+    // Only when it is still there: a moment later the same path may be the
+    // uninstaller of a new installation.
+    if uninstalled && origin.exists() {
         files.push(origin.to_path_buf());
         // The state directory, then the `TigerSetup` directory above it.
         directories.extend(origin.ancestors().skip(1).take(2).map(Path::to_path_buf));

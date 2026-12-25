@@ -472,6 +472,12 @@ try {
 
     # TigerSetup Help is the PDF, and opens directly: no question first.
     Start-Phase 'help-pdf'
+    # Edge, the PDF viewer of a clean Windows, puts its own first-run tour in
+    # front of the first page a new profile opens. It is turned off by Edge's
+    # policy: the row asks what the shortcut opens, not how Edge welcomes one.
+    $edgePolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+    $null = New-Item -Path $edgePolicy -Force
+    $null = New-ItemProperty -Path $edgePolicy -Name HideFirstRunExperience -PropertyType DWord -Value 1 -Force
     Open-Link $helpLink
     $viewer = Wait-Window -TitlePattern 'TigerSetup-Help\.pdf' -TimeoutSeconds 60
     Start-Sleep -Seconds 2
