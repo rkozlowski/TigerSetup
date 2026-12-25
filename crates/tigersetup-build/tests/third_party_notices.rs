@@ -16,10 +16,11 @@ fn repository_root() -> PathBuf {
 #[test]
 fn the_notices_list_exactly_the_crates_the_release_binaries_link() {
     let root = repository_root();
+    // Named relative to the repository: `canonicalize` answers a `\\?\` path,
+    // which PowerShell's RemoteSigned policy takes for a remote one and refuses.
     let output = Command::new("pwsh")
         .args(["-NoProfile", "-NonInteractive", "-File"])
-        .arg(root.join("eng").join("Update-ThirdPartyNotices.ps1"))
-        .arg("-Check")
+        .args(["eng\\Update-ThirdPartyNotices.ps1", "-Check"])
         .current_dir(&root)
         .output()
         .expect("pwsh runs the notices check");
