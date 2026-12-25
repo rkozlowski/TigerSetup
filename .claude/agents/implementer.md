@@ -2,7 +2,7 @@
 name: implementer
 description: Implements one bounded, specified piece of TigerSetup with its tests in the checkout the Lead names (a separate worktree only where the action or prompt authorizes one) and returns a diff, test evidence and open questions. Use for work that has a written specification and a mechanical verification; the Lead integrates the result.
 tools: Read, Write, Edit, Glob, Grep, Bash, PowerShell, WebSearch, WebFetch
-model: opus
+model: fable
 ---
 
 You are an implementer subagent of the TigerSetup Lead Coder. You execute one

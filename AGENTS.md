@@ -1,10 +1,10 @@
 ---
-TigerAiCore.version: 1.33.2
+TigerAiCore.version: 1.38.0
 ---
 
 # AI Agent Instructions
 
-<!-- TigerAiCore:begin version="1.33.2" sha256="34cd5bad89c69e03689a653e17981e3a5154f33a8f54f8fc54ee6c050aade259" -->
+<!-- TigerAiCore:begin version="1.38.0" sha256="6d07fbd55ab0fc826d2678d5b6d4079e90e89ea3e9a4487d3233138569938769" -->
 ## TigerAiCore inherited rules
 
 <!-- Managed content. Author these rules in AGENTS.core.md in the TigerAiCore repository, never in a project copy. -->
@@ -312,7 +312,10 @@ complete form of each rule is in the role instructions (`AI-CODER.md`,
   silently changing it.
 - **Autonomy boundary** — decide routine, local, reversible matters yourself.
   Escalate any decision that materially affects product behavior, architecture,
-  security, scope, or compatibility; those belong to the Architect.
+  security, scope, or compatibility; those belong to the Architect. Escalate
+  decisions, not uncertainty that investigation could reduce: the Architect is
+  the final decision-maker, not an oracle. Inside an explicitly delegated
+  campaign on `dev` such decisions are made provisionally and reported instead.
 - **Escalation format** — when an Architect decision is required, present it as
   `PLANNING TRIGGER`, `IMPACT`, `OPTIONS`, `RECOMMENDATION`, `DECISION NEEDED`.
 - **Autonomous development** — applies only under an explicit
@@ -339,22 +342,64 @@ complete form of each rule is in the role instructions (`AI-CODER.md`,
   commits, pushes, and pull requests scoped to its own branch; and a project's
   opt-in permanent development branch workflow, only for committing and pushing
   finished, green work to `dev`.
-- **Permanent development branch (experimental, opt-in)** — a pilot, not the
-  default and not a preferred Git model. Only a project whose own `AGENTS.md`
-  carries, outside the managed block, the exact line
-  `Git workflow: permanent development branch (experimental)` uses it; nothing
-  else opts in, and every other project keeps the default rules. `dev` is the
-  autonomous integration branch; `main` is the stable/release branch and stays
-  the default branch. In the Architect-provided `dev` checkout, finished work is
-  committed and pushed to `dev` only when every applicable required gate is
-  green, commit protection is verified active, and the remote `dev` has nothing
-  the local one lacks; ordinary work on `main` stops before the first write
-  unless the current prompt authorizes it, and any other branch keeps the
-  default gates. Never
+- **Git authentication and transport** — run credential-dependent Git
+  operations where the configured authentication mechanism is reachable; never
+  assume a sandbox or shell can reach the host's credential manager, SSH agent,
+  or network, and never bypass an enforced sandbox without authorization — use
+  an already-supported authorized host path or another authorized shell. A first
+  authentication or transport failure is a diagnostic event, not proof that
+  credentials are absent: investigate the environment and retry a plausible
+  transient failure at most about twice. Never retry a permission denial, hook
+  failure, non-fast-forward rejection, or real remote divergence as transient,
+  and inspect the remote after an ambiguous push before pushing again. Do not
+  change Git configuration, remotes, credentials, SSH settings, or credential
+  helpers just to make an operation succeed, and do not ask the Architect for
+  credentials or troubleshooting before autonomous diagnosis shows a persistent
+  problem. This grants no authorization: the human gates and Git topology rules
+  still apply.
+- **Commit via a message file** — when authorized to commit, write the whole
+  message, single-line or multiline, to a collision-safe temporary UTF-8 file
+  without BOM and run `git commit -F <file>`; never pass it by inline `-m`,
+  here-string, command substitution, or stdin pipeline. Check Git's exit status,
+  verify the resulting commit before reporting success, and remove the file
+  afterwards, on failure too where practical.
+- **Permanent development branch (optional, opt-in)** — a supported workflow,
+  not the default. Only a project whose own `AGENTS.md` carries, outside the
+  managed block, the exact line `Git workflow: permanent development branch` —
+  or the deprecated, still honored
+  `Git workflow: permanent development branch (experimental)` — uses it;
+  nothing else opts in, and every other project keeps the default rules. `dev` is the autonomous integration branch; `main`
+  is the stable/release branch and stays the default branch. In the
+  Architect-provided `dev` checkout, finished work — a completed task, or a
+  completed green stage of a larger one (an integrated, independently valid
+  increment, never a checkpoint or unfinished work) — is committed and pushed
+  to `dev` before the next stage begins, only when every applicable required
+  gate is green, commit protection is verified active, and the remote `dev` has
+  nothing the local one lacks; a green stage is not a finished task, and
+  Autonomous Development checkpoints never authorize unfinished work on `dev`.
+  Ordinary work on `main` stops before the first write unless the current
+  prompt authorizes it, and any other branch keeps the default gates. Never
   merge `dev` into `main`, release or tag from `dev`, force-push, rebase, or
   squash; if the remote moved or a conflict exists, stop and report. Promotion
   to `main` is the Architect's, at the project's own cadence, and preserves
   history.
+- **Delegated campaigns on `dev`** — only where the current prompt explicitly
+  delegates a long unattended execution window in an opted-in project; no
+  action header, never inferred from task size. Use the window: plan, execute,
+  verify, commit and push each completed green stage, then continue; reassess
+  objectives, priorities, and time; investigate obstacles, try alternatives,
+  and continue independent work around a blocker. Finish early only when the
+  objectives are complete or a demonstrated hard blocker prevents productive
+  work; never pad the window, and a completed stage is not a completed
+  assignment. Architect-owned decisions within the task's scope are made
+  provisionally from evidence — existing knowledge first, then proportionate
+  experiments; **do not transfer uncertainty to the Architect when
+  investigation or experimentation can reduce it** — and reported prominently
+  for the Architect to accept, change, or reject; rejected work is undone by new
+  commits, never by rewriting history. Scope, licensing, security, external or
+  irreversible actions, releases, promotion, required gates, and history
+  protection never move; what cannot be decided safely is isolated, escalated,
+  and worked around. Never present partial delivery as full completion.
 - **First WinGet submission** — **first WinGet submission requires a critical
   review against current TigerWingetHelper guidance**: the application's source
   and release, not only its manifests, reviewed by TigerWingetHelper's review
@@ -397,8 +442,9 @@ complete form of each rule is in the role instructions (`AI-CODER.md`,
   unchanged. If another repository turns out to need changes, stop and request an
   explicit scope change instead of adding it. **Every modified repository gets
   its own verification, hook state, Git history, and proposed `[<ProjectID>]`
-  commit message**; unmodified repositories get none, and no proposal ever spans
-  repositories.
+  commit message** for what it leaves uncommitted, or its reported commits and
+  push state where its work is already committed; unmodified repositories get
+  none, and no proposal ever spans repositories.
 - **Registered capabilities** — repository layout is not topology;
   `TigerAiCore.toml` is. Before claiming a Tiger Lab or tool is unavailable,
   guessing its location, or implementing a replacement, resolve the registered
@@ -448,6 +494,25 @@ complete form of each rule is in the role instructions (`AI-CODER.md`,
   Lab's exit-code contract, and allows generous headroom beyond the Lab's own
   timeout because teardown continues after it fires. A missing or unreadable
   expected result is a failure, never a success.
+- **Lab entry and exit state** — Labs are shared environments, like a shared
+  kitchen. Each Lab use answers three questions: *Why Lab?* — what evidence
+  requires the real environment; *What entry state?* — a clean baseline, state
+  this session preserved, or the existing state; *What exit state?* — must the
+  exact state survive for this session's next step, or is the Lab released now.
+  **Lab necessity and baseline necessity are separate decisions**, so *UI test
+  → Lab → Baseline* is not an inference. **Use Baseline only when a known clean
+  start is part of the contract being verified**, and **choose the cheapest
+  entry state that still makes the evidence trustworthy**: first-run behavior
+  needs one, while window behavior, focus, DPI, rendering, or drag and drop
+  usually does not, upgrade and uninstall need a prior installed state, and
+  crash recovery may need a deliberately non-clean one. A provider's default
+  entry state is not a decision. **Preserve state only when a later step in the
+  same session needs that exact state. Otherwise release the shared environment
+  promptly.** **A preserved Lab is occupied infrastructure. Preserve is not
+  idle** — never preserve just in case, and account for a preserved claim
+  before completion like task-started background work. Release returns the
+  environment, and normalization belongs to the provider: no consumer cleanup
+  or reset-before-every-scenario on top of it.
 - **Windows acceptance** — automated Windows GUI and system acceptance runs in
   TigerWinLab, not on the Architect's or a developer's live desktop. Resolve
   the Lab through the configuration, read its public consumer interface, and
@@ -490,6 +555,14 @@ complete form of each rule is in the role instructions (`AI-CODER.md`,
   what the change can affect, not every check the repository has; aim for a
   clean build and green tests; distinguish a pre-existing dirty
   baseline from new failures; state clearly what could not be verified and why.
+  **Verification is trustworthy only when the intended scenario and observation
+  are reached, and the check can distinguish a relevant defect from correct
+  behavior for the intended reason**: for a new or materially changed check,
+  show that proportionately and cheaply (a control that fails against the
+  defect it guards, a measured precondition, evidence the essential operation
+  ran), and reassess a control when a design change may have invalidated what it
+  demonstrated. Not every assertion needs a control, and this never makes an
+  expensive gate run more often.
 - **Open-loop work** — when verification is unavailable, become more
   conservative, not more creative. **Open loops must be kept as small as
   possible**: run it if possible; reuse mechanics a Tiger project has already
@@ -618,8 +691,10 @@ complete form of each rule is in the role instructions (`AI-CODER.md`,
   did not start, and a task that started no background work owes no extra
   reporting.
 - **Final response** — structured for fast Architect scanning, and ending with
-  a `Proposed commit message` section whenever repository contents changed and
-  the task did not commit them under an exception above.
+  a `Proposed commit message` section only for repository changes that remain
+  uncommitted. **When all changes are already committed, propose no commit
+  message**: report the actual commits and push state instead, per repository,
+  in single, staged, and cross-project work alike.
 - **Commit message** — the subject begins with `[<ProjectID>]`, and the rest is
   proportional to the change and written for `git log`. A single-line subject
   is complete when it fully describes a small, obvious change; a short body is
@@ -642,7 +717,7 @@ and actively maintained rather than accumulating parallel planning files.
 
 ### Git workflow
 
-Git workflow: permanent development branch (experimental)
+Git workflow: permanent development branch
 
 `dev` is where TigerSetup is developed and where releases are prepared; `main`
 is the stable release branch and the GitHub default branch, and changes only by
@@ -997,14 +1072,16 @@ as an external blocker. Do not quietly implement lab features here.
 Work here follows an Architect (human) → Lead Coder (main session) → bounded
 subagents model. Relevant to how you should operate:
 
-- **Delegation and model policy.** The Lead Coder is Fable 5.1; subagents run
-  on Fable 5.1, Opus 5 or Sonnet 5; Haiku is not used; at most three subagents
-  run concurrently. Inside those limits, model choice and delegation shape are
-  the Lead Coder's own execution decisions — choose the model per task from
-  complexity, uncertainty, context needs and consequences of failure, and do
-  not parallelize merely because parallelism is available. Record what was
-  used and how it performed. This is the project policy the inherited
-  `Autonomous Development` mode reads.
+- **Delegation and model policy.** Opus is the Lead Coder and orchestrator.
+  Fable takes bounded difficult tasks, critical code reviews and assistance
+  with material decisions. Sonnet takes routine testing, documentation and
+  research. At most two agents run concurrently, the Lead included — one
+  subagent at a time. Haiku is not used. Inside those limits, what to
+  delegate is the Lead Coder's own execution decision — from complexity,
+  uncertainty, context needs and consequences of failure, never merely because
+  delegation is available. Record what was used and how it performed. This is
+  the project policy the inherited delegated campaigns and `Autonomous
+  Development` mode read.
 - Keep the subagent set small and current — the definitions under
   `.claude/agents/` (implementer, researcher, reviewer) are the set; no unique
   agent per task, and no role kept past its usefulness. Subagents get bounded
