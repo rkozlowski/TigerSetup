@@ -59,6 +59,32 @@ function Test-DependencyPresent {
     }
 }
 
+function Save-Download {
+    <#
+        .SYNOPSIS
+        Downloads one runtime, waiting for a guest whose name resolution is not
+        up yet, and returns the number of attempts.
+
+        .DESCRIPTION
+        A guest started from its baseline can answer the Lab before it can
+        resolve a public name. Only that failure is waited out, for about two
+        minutes; every other download error is the row's to report at once.
+    #>
+    param([string] $Uri, [string] $OutFile, [int] $Attempts = 12, [int] $DelaySeconds = 10)
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+            return $attempt
+        }
+        catch [System.Net.WebException] {
+            if ($_.Exception.Status -ne [System.Net.WebExceptionStatus]::NameResolutionFailure -or $attempt -ge $Attempts) { throw }
+            Write-Host "Attempt $attempt of ${Attempts}: $($_.Exception.Message)"
+            Start-Sleep -Seconds $DelaySeconds
+            Clear-DnsClientCache -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $results = [System.Collections.Generic.List[object]]::new()
 $failed = $false
@@ -66,7 +92,7 @@ foreach ($dependency in @(Get-Member2 $request 'dependencies')) {
     if ($null -eq $dependency) { continue }
     $id = [string] $dependency.id
     $before = Test-DependencyPresent (Get-Member2 $dependency 'detect')
-    $record = [ordered]@{ id = $id; before = $before; downloaded = $null; exitCode = $null; durationSeconds = $null; after = $null; error = $null }
+    $record = [ordered]@{ id = $id; before = $before; downloaded = $null; downloadAttempts = $null; exitCode = $null; durationSeconds = $null; after = $null; error = $null }
     if ($null -ne $before -and [bool] $before.present -and -not [bool] (Get-Member2 $dependency 'force')) {
         $record.after = $before
         $results.Add([pscustomobject] $record)
@@ -76,7 +102,7 @@ foreach ($dependency in @(Get-Member2 $request 'dependencies')) {
     try {
         $target = Join-Path $env:TIGERWINLAB_JOB_WORKSPACE ([string] $dependency.file)
         $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        Invoke-WebRequest -Uri ([string] $dependency.url) -OutFile $target -UseBasicParsing
+        $record.downloadAttempts = Save-Download -Uri ([string] $dependency.url) -OutFile $target
         $record.downloaded = (Get-Item -LiteralPath $target).Length
         $arguments = @(@(Get-Member2 $dependency 'arguments') | ForEach-Object { [string] $_ })
         $process = Start-Process -FilePath $target -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
