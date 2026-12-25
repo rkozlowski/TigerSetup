@@ -2007,6 +2007,39 @@ informational_version = 0.8.0+abc123
 For a .NET project the evaluated MSBuild `Version` is the authority for the
 installer/package version; EXE metadata is validation input.
 
+**A package version is `Major.Minor.Patch[.Revision][-pre.release]`:** three or
+four decimal parts without leading zeros and an optional SemVer 2.0.0
+pre-release suffix — `1.2.3`, `0.4.4.19`, `2.0.0-rc.1`, `1.2.3.4-beta`. At most
+128 characters, which is WinGet's own limit. A SemVer build suffix (`+abc123`)
+is not part of it: a provider's value loses it, and a typed one is refused.
+
+- **The text is the product's.** The installer's file name and `ProductVersion`,
+  the Add/Remove Programs `DisplayVersion`, the WinGet `PackageVersion`,
+  `%VERSION%` and the recorded state carry the version exactly as it was
+  written. Nothing adds or removes a `.0`.
+- **The comparison is the version's.** A missing fourth part is zero, so
+  `1.2.3` and `1.2.3.0` are the same version; the numbers decide first; a
+  pre-release precedes its release; two pre-releases of one version follow
+  SemVer precedence. A run over the same version written the other way is a
+  reinstall (or a repair), never an upgrade, and leaves the text of the package
+  that ran; a built executable whose `ProductVersion` is the same version
+  written the other way is not stale.
+- **Windows gets the numbers.** `FileVersion` and both numeric fields of the
+  fixed block are the four numeric parts alone, and a pre-release sets
+  `VS_FF_PRERELEASE`. A number above a field's 65535 is written as 65535.
+
+A *dependency's* version is somebody else's text and keeps its own rule (§7.9):
+the pre-release rules above do not reach it.
+
+WinGet orders versions by an algorithm of its own that has no notion of a
+pre-release. It agrees with the rules above wherever the numbers differ and
+between a pre-release and its release, for three and four parts alike. Two
+pre-releases *of one version* can sort differently there: WinGet ignores letter
+case, compares the first identifier as text (`-2` above `-10`), drops a
+trailing `.0`, and puts `1.2.3-rc.1` below every `1.2.3.0-…`. A lower-case word
+followed by a number counted from 1, with the numeric parts always written the
+same way — `1.2.3-beta.1`, `-beta.2`, `-rc.1` — orders identically in both.
+
 ---
 
 ## 10. Platform baseline and the generated installer

@@ -10,20 +10,22 @@
 //! padding that follows it (the parent pads between children).
 
 use windows_sys::Win32::Storage::FileSystem::{
-    VFT_APP, VOS_NT_WINDOWS32, VS_FFI_SIGNATURE, VS_FFI_STRUCVERSION,
+    VFT_APP, VOS_NT_WINDOWS32, VS_FF_PRERELEASE, VS_FFI_SIGNATURE, VS_FFI_STRUCVERSION,
 };
+
+use tigersetup_format::version::ProductVersion;
 
 /// The strings and versions a version resource carries. An empty string is
 /// left out of the string table rather than written as an empty value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub company_name: String,
     pub product_name: String,
-    /// As written: `Major.Minor.Patch`.
+    /// The product version as written.
     pub product_version: String,
-    /// The version padded with `.0` to four parts: the string and the fixed
-    /// block carry the same value.
-    pub file_version: String,
+    /// The same version parsed: the four numbers of the fixed block and of
+    /// the `FileVersion` string, and whether it is a pre-release.
+    pub version: ProductVersion,
     pub file_description: String,
     pub legal_copyright: String,
     pub original_filename: String,
@@ -34,26 +36,12 @@ pub struct Identity {
 pub const LANGUAGE: u16 = 0x0409;
 pub const CODE_PAGE: u16 = 1200;
 
-/// Four numeric parts of a dotted version, missing parts zero and a part
-/// that does not fit a 16-bit field clamped to its maximum. A version resource
-/// cannot express more than that, and clamping is a visible loss where
-/// wrapping would be a silent one.
-pub fn version_parts(version: &str) -> [u16; 4] {
-    let mut parts = [0u16; 4];
-    for (slot, part) in parts.iter_mut().zip(version.split('.')) {
-        *slot = part
-            .trim()
-            .parse::<u64>()
-            .map(|value| u16::try_from(value).unwrap_or(u16::MAX))
-            .unwrap_or(0);
-    }
-    parts
-}
-
-/// `Major.Minor.Patch` padded with `.0` to four parts.
-pub fn padded_version(version: &str) -> String {
-    let parts = version_parts(version);
-    format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+/// The numeric version as Windows writes it: always four parts.
+fn file_version(version: &ProductVersion) -> String {
+    version
+        .windows_parts()
+        .map(|part| part.to_string())
+        .join(".")
 }
 
 fn utf16z(text: &str) -> Vec<u16> {
@@ -111,19 +99,23 @@ fn string_node(name: &str, value: &str) -> Vec<u8> {
 }
 
 fn fixed_file_info(identity: &Identity) -> Vec<u8> {
-    let file = version_parts(&identity.file_version);
-    let product = version_parts(&identity.product_version);
-    let ms = |parts: [u16; 4]| ((parts[0] as u32) << 16) | parts[1] as u32;
-    let ls = |parts: [u16; 4]| ((parts[2] as u32) << 16) | parts[3] as u32;
+    let [major, minor, patch, revision] = identity.version.windows_parts().map(u32::from);
+    let (ms, ls) = ((major << 16) | minor, (patch << 16) | revision);
+    let flags = if identity.version.is_pre_release() {
+        VS_FF_PRERELEASE
+    } else {
+        0
+    };
     let mut out = Vec::with_capacity(52);
     push_u32(&mut out, VS_FFI_SIGNATURE as u32);
     push_u32(&mut out, VS_FFI_STRUCVERSION as u32);
-    push_u32(&mut out, ms(file));
-    push_u32(&mut out, ls(file));
-    push_u32(&mut out, ms(product));
-    push_u32(&mut out, ls(product));
+    // The file version, then the product version.
+    for _ in 0..2 {
+        push_u32(&mut out, ms);
+        push_u32(&mut out, ls);
+    }
     push_u32(&mut out, 0x3f); // dwFileFlagsMask
-    push_u32(&mut out, 0); // dwFileFlags
+    push_u32(&mut out, flags); // dwFileFlags
     push_u32(&mut out, VOS_NT_WINDOWS32);
     push_u32(&mut out, VFT_APP as u32);
     push_u32(&mut out, 0); // dwFileSubtype
@@ -134,10 +126,11 @@ fn fixed_file_info(identity: &Identity) -> Vec<u8> {
 
 /// The complete `VS_VERSIONINFO` resource for an identity.
 pub fn encode(identity: &Identity) -> Vec<u8> {
+    let file_version = file_version(&identity.version);
     let strings: Vec<Vec<u8>> = [
         ("CompanyName", &identity.company_name),
         ("FileDescription", &identity.file_description),
-        ("FileVersion", &identity.file_version),
+        ("FileVersion", &file_version),
         ("InternalName", &identity.internal_name),
         ("LegalCopyright", &identity.legal_copyright),
         ("OriginalFilename", &identity.original_filename),
@@ -175,23 +168,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn versions_pad_to_four_parts_and_clamp_what_does_not_fit() {
-        assert_eq!(version_parts("0.5.0"), [0, 5, 0, 0]);
-        assert_eq!(version_parts("1.2.3.4"), [1, 2, 3, 4]);
-        assert_eq!(version_parts("70000.1.x"), [u16::MAX, 1, 0, 0]);
-        assert_eq!(padded_version("0.8.2"), "0.8.2.0");
-        assert_eq!(padded_version(""), "0.0.0.0");
-    }
-
-    #[test]
     fn the_blob_is_dword_aligned_and_starts_with_the_fixed_block() {
         let identity = Identity {
             company_name: "IT Tiger".into(),
             product_name: "Sample".into(),
             product_version: "1.2.3".into(),
-            file_version: "1.2.3.0".into(),
+            version: ProductVersion::parse("1.2.3").unwrap(),
             file_description: "Sample Setup".into(),
-            ..Identity::default()
+            legal_copyright: String::new(),
+            original_filename: String::new(),
+            internal_name: String::new(),
         };
         let blob = encode(&identity);
         assert_eq!(u16::from_le_bytes([blob[0], blob[1]]) as usize, blob.len());
@@ -206,6 +192,14 @@ mod tests {
         );
         let file_ms = u32::from_le_bytes(blob[fixed + 8..fixed + 12].try_into().unwrap());
         assert_eq!(file_ms, (1 << 16) | 2);
+        let flags = |blob: &[u8]| blob[fixed + 28];
+        assert_eq!(flags(&blob), 0);
+        let pre_release = Identity {
+            product_version: "1.2.3-rc.1".into(),
+            version: ProductVersion::parse("1.2.3-rc.1").unwrap(),
+            ..identity.clone()
+        };
+        assert_eq!(flags(&encode(&pre_release)), VS_FF_PRERELEASE as u8);
         // The same identity encodes to the same bytes.
         assert_eq!(blob, encode(&identity));
         // An omitted string shrinks the blob rather than writing an empty value.

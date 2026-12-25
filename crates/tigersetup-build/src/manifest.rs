@@ -155,6 +155,8 @@ use tigersetup_format::metadata::{
     validate_registry_key, validate_relative_path, validate_scheme, validate_url, validate_verb,
 };
 
+use tigersetup_format::version::ProductVersion;
+
 use crate::{BuildError, Result};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1092,7 +1094,7 @@ impl Manifest {
         identity::validate_product_id(&self.package.id)?;
         identity::validate_name(&self.package.name)?;
         if let Some(version) = &self.package.version {
-            identity::validate_version(version)?;
+            ProductVersion::parse(version)?;
         }
         if self.package.publisher.trim().is_empty() {
             return Err(invalid("package.publisher is empty".into()));

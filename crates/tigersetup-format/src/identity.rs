@@ -163,27 +163,9 @@ pub fn validate_link_name(name: &str) -> Result<(), FormatError> {
     }
 }
 
-/// Versions are `major.minor.patch`, each a decimal number without leading
-/// zeros (except `0` itself).
-pub fn validate_version(version: &str) -> Result<(), FormatError> {
-    let parts: Vec<&str> = version.split('.').collect();
-    let part_ok = |p: &str| {
-        !p.is_empty()
-            && p.chars().all(|c| c.is_ascii_digit())
-            && (p == "0" || !p.starts_with('0'))
-            && p.len() <= 9
-    };
-    if parts.len() == 3 && parts.iter().all(|p| part_ok(p)) {
-        Ok(())
-    } else {
-        Err(FormatError::new(
-            "package_version_invalid",
-            format!("version {version:?} is not major.minor.patch"),
-        ))
-    }
-}
-
-/// Numeric comparison of two validated versions.
+/// Numeric comparison of two dotted versions of a dependency, as a detector or
+/// the catalog reports them. A package's own version is a
+/// [`crate::version::ProductVersion`] and compares by its rules.
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let parse = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
     parse(a).cmp(&parse(b))
@@ -285,9 +267,6 @@ mod tests {
         ] {
             assert!(validate_link_name(bad).is_err(), "{bad:?}");
         }
-        assert!(validate_version("1.0.0").is_ok());
-        assert!(validate_version("1.0").is_err());
-        assert!(validate_version("01.0.0").is_err());
         assert_eq!(
             compare_versions("1.10.0", "1.9.0"),
             std::cmp::Ordering::Greater

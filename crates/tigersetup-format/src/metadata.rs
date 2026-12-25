@@ -879,7 +879,7 @@ impl Metadata {
             .ok_or_else(|| invalid("package section is missing".into()))?;
         crate::identity::validate_product_id(&package.id)?;
         crate::identity::validate_name(&package.name)?;
-        crate::identity::validate_version(&package.version)?;
+        crate::version::ProductVersion::parse(&package.version)?;
         let install = self
             .install
             .as_ref()

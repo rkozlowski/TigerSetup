@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use tigersetup_engine::elevation::Intent;
 use tigersetup_engine::format::identity::Scope;
 use tigersetup_engine::format::metadata::{Launch, OptionKind, OptionValue};
+use tigersetup_engine::format::version::same_version;
 use tigersetup_engine::report::Outcome;
 use tigersetup_engine::resource::predicate::Options;
 use tigersetup_engine::target::{self, Decision, ExistingInstallation};
@@ -283,7 +284,9 @@ impl Session {
             (Operation::Uninstall, _) => FlowKind::Uninstall,
             (Operation::Repair, _) => FlowKind::Repair,
             (_, None) => FlowKind::Install,
-            (_, Some(installed)) if installed.version == declared.version => FlowKind::Reinstall,
+            (_, Some(installed)) if same_version(&installed.version, &declared.version) => {
+                FlowKind::Reinstall
+            }
             (_, Some(_)) => FlowKind::Upgrade,
         };
 

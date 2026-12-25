@@ -34,7 +34,7 @@ pub mod version;
 use std::path::Path;
 
 pub use icon::Image;
-pub use version::{Identity, padded_version};
+pub use version::Identity;
 
 use crate::Result;
 
@@ -145,6 +145,7 @@ mod tests {
     use super::*;
     use crate::metadata::version_info;
     use std::path::PathBuf;
+    use tigersetup_format::version::ProductVersion;
 
     /// A real PE with a version resource and icons of its own, which the
     /// rewrite must replace rather than add to.
@@ -158,7 +159,7 @@ mod tests {
             company_name: "IT Tiger".into(),
             product_name: "TigerMarkView".into(),
             product_version: "0.8.2".into(),
-            file_version: padded_version("0.8.2"),
+            version: ProductVersion::parse("0.8.2").unwrap(),
             file_description: "TigerMarkView Setup".into(),
             legal_copyright: "Copyright (c) 2026 IT Tiger".into(),
             original_filename: "TigerMarkView-0.8.2-Setup.exe".into(),
@@ -186,6 +187,32 @@ mod tests {
 
     fn images_of(ico: &[u8]) -> Vec<Image> {
         icon::parse("test", ico).unwrap()
+    }
+
+    #[test]
+    fn a_version_keeps_its_text_and_gives_windows_its_numbers() {
+        let engine = std::fs::read(inbox_executable()).unwrap();
+        for (text, numbers) in [
+            ("1.2.3", "1.2.3.0"),
+            ("1.2.3.0", "1.2.3.0"),
+            ("0.4.4.19", "0.4.4.19"),
+            ("1.2.3-beta.7", "1.2.3.0"),
+            ("1.2.3.4-rc.1", "1.2.3.4"),
+        ] {
+            let identity = Identity {
+                product_version: text.into(),
+                version: ProductVersion::parse(text).unwrap(),
+                ..sample_identity()
+            };
+            let rewritten = apply(&engine, &identity, TIGERSETUP_ICON, TIGERSETUP_ICON).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("Sample-Setup.exe");
+            std::fs::write(&path, &rewritten).unwrap();
+            let info = version_info::read(&path).unwrap();
+            assert_eq!(info.product_version, text);
+            assert_eq!(info.file_version, numbers, "{text}");
+            assert_eq!(info.file_version_string, numbers, "{text}");
+        }
     }
 
     #[test]

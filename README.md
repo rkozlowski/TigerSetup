@@ -195,7 +195,7 @@ result as compact runtime metadata. Every section other than `[package]` and
 [package]
 id = "Contoso.MyApp"
 name = "MyApp"
-version = "1.0.0"                      # or from [metadata]
+version = "1.0.0"                      # 3 or 4 parts, optional -pre.release; or from [metadata]
 publisher = "Contoso"
 description = "Does the thing."        # Add/Remove Programs and the shortcuts
 copyright = "© 2026 Contoso"
@@ -400,6 +400,14 @@ executable = "publish/MyApp.exe"              # C++, Rust, anything with a versi
 A value typed in `[package]` wins over a provider's. `tiger-setup metadata
 TigerSetup.toml` lists every value, where it came from, and what was
 validated; `--json` gives the same with stable identifiers.
+
+A version has three or four numeric parts and, optionally, a SemVer pre-release
+suffix: `1.2.3`, `0.4.4.19`, `2.0.0-rc.1`. It is shown everywhere exactly as you
+write it; Windows' numeric file version is derived from it (`2.0.0-rc.1` →
+`2.0.0.0`). `1.2.3` and `1.2.3.0` are the same version, and a pre-release comes
+before its release. For pre-releases you publish through WinGet, write a
+lower-case word and a number counted from 1 (`-beta.1`, `-rc.2`): that is the
+form WinGet orders the same way.
 
 ## Common packaging tasks
 

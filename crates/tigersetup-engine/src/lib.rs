@@ -35,6 +35,7 @@ use std::time::Instant;
 
 use tigersetup_format::identity::{self, Scope};
 use tigersetup_format::metadata::{OptionValue, Role};
+use tigersetup_format::version::same_version;
 use tigersetup_format::{Installer, Metadata};
 
 use report::{
@@ -960,7 +961,9 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
             // package and the options in effect against what is owned; only
             // a same-version run with nothing to change is a no-op — and a
             // licence acceptance the installation does not record yet is
-            // something to change.
+            // something to change, as is the same version written another
+            // way (1.2.3 against 1.2.3.0): the installation carries the
+            // text of the package that installed it last.
             let existing = installation::read(&db)?;
             let accepted = accepted_license(package, options);
             let mut outcome = match &existing {
@@ -987,7 +990,9 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
                 _ => {
                     let kind = match &existing {
                         None => TxnKind::Install,
-                        Some(row) if row.version == package.version() => TxnKind::Reinstall,
+                        Some(row) if same_version(&row.version, package.version()) => {
+                            TxnKind::Reinstall
+                        }
                         Some(_) => TxnKind::Upgrade,
                     };
                     reconcile_run(
@@ -1052,7 +1057,7 @@ pub fn repair(package: &Package, options: &RunOptions, sink: &mut dyn EventSink)
                     ),
                 ));
             };
-            let kind = if existing.version == package.version() {
+            let kind = if same_version(&existing.version, package.version()) {
                 TxnKind::Repair
             } else {
                 TxnKind::Upgrade

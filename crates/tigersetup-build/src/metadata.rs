@@ -15,7 +15,7 @@ pub mod version_info;
 
 use std::collections::BTreeMap;
 
-use tigersetup_format::identity;
+use tigersetup_format::version::{ProductVersion, same_version};
 
 use crate::manifest::{LoadedManifest, MetadataSource, PackageSection};
 use crate::{BuildError, Result};
@@ -243,7 +243,7 @@ pub fn combine(
             ),
         ));
     }
-    identity::validate_version(&resolved.version)?;
+    ProductVersion::parse(&resolved.version)?;
 
     resolved.description = resolved.record(
         "description",
@@ -338,7 +338,7 @@ fn validate_against_binary(
     if !version_is_the_binarys {
         let origin = version_origin.map(Provenance::describe).unwrap_or_default();
         let actual = without_build_metadata(&binary.product_version);
-        if actual != resolved.version {
+        if !same_version(actual, &resolved.version) {
             return Err(mismatch(
                 version_info::PRODUCT_VERSION,
                 actual,
@@ -541,6 +541,24 @@ mod tests {
             "{:?}",
             resolved.validations[0]
         );
+    }
+
+    #[test]
+    fn a_binary_that_writes_the_same_version_with_a_revision_of_zero_matches() {
+        let package = package("version = \"1.2.3\"\npublisher = \"IT Tiger\"");
+        let evaluation = evaluation(&[]);
+        let resolve = |product_version: &str| {
+            combine(
+                &package,
+                MetadataSource::Msbuild,
+                Some(&evaluation),
+                Some(&binary(product_version, "Sample", "IT Tiger")),
+            )
+        };
+        assert_eq!(resolve("1.2.3.0+abc").unwrap().version, "1.2.3");
+        for other in ["1.2.3.1", "1.2.3-rc.1"] {
+            assert_eq!(resolve(other).unwrap_err().code, "metadata_mismatch");
+        }
     }
 
     #[test]

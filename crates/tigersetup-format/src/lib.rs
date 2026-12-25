@@ -25,6 +25,7 @@ pub mod identity;
 pub mod installer;
 pub mod metadata;
 pub mod payload;
+pub mod version;
 pub mod window;
 
 use std::fmt;

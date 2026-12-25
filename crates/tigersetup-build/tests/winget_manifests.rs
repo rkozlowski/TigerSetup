@@ -496,6 +496,29 @@ fn a_registration_that_differs_from_the_package_is_described_and_nothing_else() 
     assert!(manifest.values("Publisher").is_empty());
     assert_eq!(manifest.values("InstallerType"), ["exe"]);
 }
+
+#[test]
+fn a_package_version_reaches_the_manifests_as_it_is_written() {
+    for version in ["0.8.1.19", "0.8.1-rc.1", "0.8.1.0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let text = MANIFEST.replace("version = \"0.8.1\"", &format!("version = \"{version}\""));
+        let installer = built_installer(root, &text);
+        let result = winget::prepare(
+            &root.join("TigerSetup.toml"),
+            &installer,
+            &root.join("winget"),
+        )
+        .unwrap();
+        assert_eq!(result.version, version);
+        for file in &result.files {
+            assert_eq!(Manifest::load(file).value("PackageVersion"), version);
+        }
+        // The registration says the same, so there is nothing to correlate.
+        assert!(!Manifest::load(&result.files[1]).has_line("  AppsAndFeaturesEntries:"));
+    }
+}
+
 #[test]
 fn a_scope_whose_root_the_package_pins_accepts_no_install_location() {
     let dir = tempfile::tempdir().unwrap();

@@ -18,6 +18,7 @@ use tigersetup_format::metadata::{
     ShortcutLocation, UrlProtocol,
 };
 use tigersetup_format::payload::{Compression, PayloadStats};
+use tigersetup_format::version::ProductVersion;
 use tigersetup_format::{Installer, hex, sha256};
 
 use crate::fileset::{self, ResolvedFile};
@@ -554,7 +555,7 @@ pub fn installer_identity(
     loaded: &LoadedManifest,
     package: &ResolvedPackage,
     installer_path: &Path,
-) -> Identity {
+) -> Result<Identity> {
     let manifest = &loaded.manifest;
     let file_name = installer_path
         .file_name()
@@ -565,16 +566,16 @@ pub fn installer_identity(
         .or_else(|| file_name.strip_suffix(".EXE"))
         .unwrap_or(&file_name)
         .to_string();
-    Identity {
+    Ok(Identity {
         company_name: manifest.package.publisher.clone(),
         product_name: manifest.package.name.clone(),
         product_version: package.version.clone(),
-        file_version: resource::padded_version(&package.version),
+        version: ProductVersion::parse(&package.version)?,
         file_description: format!("{} Setup", manifest.package.name),
         legal_copyright: package.copyright.clone(),
         original_filename: file_name,
         internal_name,
-    }
+    })
 }
 
 /// The bytes of the `.ico` that becomes the installer's executable icon,
@@ -634,7 +635,7 @@ pub fn build(request: &BuildRequest<'_>) -> Result<BuildResult> {
         &loaded.manifest.package.name,
         &package.version,
     );
-    let identity = installer_identity(&loaded, &package, &installer_path);
+    let identity = installer_identity(&loaded, &package, &installer_path)?;
     let exe_icon = executable_icon(&loaded)?;
     // Both copies get the product's identity: the loader is what Explorer
     // shows for the file, the engine is the process the taskbar, Task
