@@ -14,6 +14,7 @@
 //!                          [--wait-for <path>] [--delete-key <HKCU subkey>]
 //!                          [--remove-dir <path>] [--hand-off <arguments...>]
 //! TigerSetupTestAction.exe --completion pwsh
+//! TigerSetupTestAction.exe --service <name> [...]
 //! ```
 //!
 //! `--completion pwsh`, alone, makes it stand in for a TigerCli application
@@ -21,6 +22,9 @@
 //! PowerShell argument completer for itself that offers `alpha`, `beta` and
 //! `gamma`, and exits 0; `--completion` with anything else beside it is an
 //! invalid-arguments error, exit 2.
+//!
+//! `--service <name>`, first, makes it a Windows service (`service.rs`), for
+//! the lab rows about packages that install one.
 //!
 //! In this order: `--marker` creates the file (and its directories) with a
 //! fixed line; `--record` appends one tab-separated line — the working
@@ -49,6 +53,8 @@
 //! everything under it; `--remove-dir <path>` removes the directory when it
 //! is empty, as an uninstaller removes a directory it created, and leaves a
 //! directory that is not.
+
+mod service;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -153,6 +159,9 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    if arguments.first().is_some_and(|a| a == "--service") {
+        std::process::exit(service::run(&arguments[1..]));
     }
     let mut exit = 0i32;
     let mut sleep = 0u64;

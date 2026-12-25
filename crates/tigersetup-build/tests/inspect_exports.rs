@@ -248,6 +248,7 @@ fn the_decoded_metadata_is_the_message_tree_and_not_the_report() {
         "quiescence",
         "file_batches",
         "launch",
+        "services",
     ];
     expected.sort_unstable();
     assert_eq!(keys, expected);

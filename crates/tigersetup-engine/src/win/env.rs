@@ -176,6 +176,43 @@ pub fn notify_association_change() -> bool {
     true
 }
 
+/// Expands `%VAR%` for comparison only, and deliberately not the way
+/// `identity::expand_template` does: that one resolves a package's own
+/// placeholders and refuses a name it does not know, because a bad template is
+/// a broken package. This one reads `PATH` entries and service
+/// command lines other software wrote, where
+/// an unknown or unset variable is ordinary — so it leaves the text as it
+/// stands rather than failing, and two spellings of one path still compare
+/// equal.
+pub fn expand(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(value) => out.push_str(&value),
+                    Err(_) => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

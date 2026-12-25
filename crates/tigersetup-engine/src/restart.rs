@@ -22,14 +22,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS, GetLastError,
+    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME, GetLastError,
     WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::RestartManager::{
-    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmConsole, RmCritical, RmEndSession, RmExplorer,
-    RmGetList, RmMainWindow, RmOtherWindow, RmRegisterResources, RmRestart, RmService, RmShutdown,
-    RmStartSession,
+    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RM_UNIQUE_PROCESS, RmConsole, RmCritical, RmEndSession,
+    RmExplorer, RmGetList, RmMainWindow, RmOtherWindow, RmRegisterResources, RmRestart, RmService,
+    RmShutdown, RmStartSession,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
@@ -143,6 +143,36 @@ impl Session {
             return Err(failed("register the files", status));
         }
         self.registered += files.len();
+        Ok(())
+    }
+
+    /// Registers processes themselves, by the identity the Restart Manager
+    /// uses: the id together with the moment the process started.
+    fn register_processes(&mut self, holders: &[HolderInfo]) -> Result<()> {
+        let processes: Vec<RM_UNIQUE_PROCESS> = holders
+            .iter()
+            .map(|holder| RM_UNIQUE_PROCESS {
+                dwProcessId: holder.process_id,
+                ProcessStartTime: FILETIME {
+                    dwLowDateTime: holder.started_at as u32,
+                    dwHighDateTime: (holder.started_at >> 32) as u32,
+                },
+            })
+            .collect();
+        let status = unsafe {
+            RmRegisterResources(
+                self.handle,
+                0,
+                std::ptr::null(),
+                processes.len() as u32,
+                processes.as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(failed("register the applications", status));
+        }
         Ok(())
     }
 
@@ -261,25 +291,25 @@ impl Drop for Session {
     }
 }
 
+/// The text of a fixed buffer, up to its NUL.
+fn name_of(buffer: &[u16]) -> String {
+    let length = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..length])
+}
+
 fn describe(infos: &[RM_PROCESS_INFO]) -> Vec<HolderInfo> {
     let self_id = std::process::id();
     infos
         .iter()
         .filter(|info| info.Process.dwProcessId != self_id)
-        .map(|info| {
-            let length = info
-                .strAppName
-                .iter()
-                .position(|c| *c == 0)
-                .unwrap_or(info.strAppName.len());
-            HolderInfo {
-                name: String::from_utf16_lossy(&info.strAppName[..length]),
-                process_id: info.Process.dwProcessId,
-                restartable: info.bRestartable != 0,
-                kind: classify(info.ApplicationType),
-                started_at: (u64::from(info.Process.ProcessStartTime.dwHighDateTime) << 32)
-                    | u64::from(info.Process.ProcessStartTime.dwLowDateTime),
-            }
+        .map(|info| HolderInfo {
+            name: name_of(&info.strAppName),
+            process_id: info.Process.dwProcessId,
+            restartable: info.bRestartable != 0,
+            kind: classify(info.ApplicationType),
+            service: name_of(&info.strServiceShortName),
+            started_at: (u64::from(info.Process.ProcessStartTime.dwHighDateTime) << 32)
+                | u64::from(info.Process.ProcessStartTime.dwLowDateTime),
         })
         .collect()
 }
@@ -398,8 +428,12 @@ impl Quiescence {
     /// sink first and reports `cancelled` when the answer is to stop. The
     /// files are freed before this returns, so the caller may open its
     /// transaction.
+    ///
+    /// `services` are the services the transaction itself stops and starts
+    /// again: they are not asked to close, and are nobody's to restart.
     pub fn acquire(
         files: &[PathBuf],
+        services: &[String],
         quiet: bool,
         reporter: &mut Reporter<'_>,
     ) -> Result<Quiescence> {
@@ -427,7 +461,7 @@ impl Quiescence {
         }
         // Same reasoning: a list that cannot be read is not a reason to
         // refuse the run.
-        let holders = match session.holders() {
+        let mut holders = match session.holders() {
             Ok(holders) => holders,
             Err(err) => {
                 reporter.event("restart_manager_unavailable", err.message);
@@ -443,6 +477,29 @@ impl Quiescence {
                 started.elapsed().as_millis()
             ),
         );
+        let all = holders.len();
+        holders.retain(|holder| {
+            holder.service.is_empty()
+                || !services
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&holder.service))
+        });
+        if holders.len() != all && !holders.is_empty() {
+            // A session closes and restarts everything it knows, so the
+            // applications that are left get one of their own.
+            let others = Session::start().and_then(|mut others| {
+                others.register_processes(&holders)?;
+                others.holders()?;
+                Ok(others)
+            });
+            session = match others {
+                Ok(others) => others,
+                Err(err) => {
+                    reporter.event("restart_manager_unavailable", err.message);
+                    return Ok(Quiescence::none());
+                }
+            };
+        }
         if holders.is_empty() {
             return Ok(Quiescence {
                 session: Some(session),
@@ -514,6 +571,15 @@ impl Quiescence {
         }
         drop(session);
     }
+}
+
+/// The services a plan holds: the transaction stops and starts them.
+pub fn held_services(operations: &[crate::plan::PlannedOperation]) -> Vec<String> {
+    operations
+        .iter()
+        .filter(|op| op.kind == crate::state::journal::OpKind::HoldService)
+        .map(|op| op.target.clone())
+        .collect()
 }
 
 /// Every file a plan will write over or delete that something on the
@@ -639,7 +705,7 @@ mod tests {
     fn a_plan_that_writes_nothing_opens_no_session() {
         let mut sink = NullSink;
         let mut reporter = Reporter::new(&mut sink);
-        let quiescence = Quiescence::acquire(&[], true, &mut reporter).unwrap();
+        let quiescence = Quiescence::acquire(&[], &[], true, &mut reporter).unwrap();
         assert!(quiescence.closed().is_empty());
         quiescence.release(&mut reporter);
     }
@@ -715,7 +781,7 @@ mod tests {
         let mut sink = NullSink;
         let mut reporter = Reporter::new(&mut sink);
         let quiescence =
-            Quiescence::acquire(std::slice::from_ref(&file), true, &mut reporter).unwrap();
+            Quiescence::acquire(std::slice::from_ref(&file), &[], true, &mut reporter).unwrap();
         assert!(quiescence.closed().is_empty());
         quiescence.release(&mut reporter);
     }
@@ -730,6 +796,7 @@ mod tests {
         assert_eq!(
             describe_holders(&[
                 HolderInfo {
+                    service: String::new(),
                     name: "TestApp".into(),
                     process_id: 42,
                     restartable: true,
@@ -737,6 +804,7 @@ mod tests {
                     started_at: 0,
                 },
                 HolderInfo {
+                    service: String::new(),
                     name: "Other".into(),
                     process_id: 7,
                     restartable: false,
@@ -750,6 +818,7 @@ mod tests {
 
     fn holder(kind: HolderKind) -> HolderInfo {
         HolderInfo {
+            service: String::new(),
             name: "Holder".into(),
             process_id: 1,
             restartable: false,

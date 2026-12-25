@@ -158,6 +158,14 @@ pub struct OwnedAction {
     pub artifact_size: Option<u64>,
 }
 
+/// An owned Windows service: its name, and the declaration it was installed
+/// with (`resource::service::Spec`, serialized).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedService {
+    pub name: String,
+    pub declared: String,
+}
+
 /// Everything the database says the installation owns.
 #[derive(Debug, Clone, Default)]
 pub struct Owned {
@@ -171,6 +179,7 @@ pub struct Owned {
     pub firewall_rules: Vec<OwnedFirewallRule>,
     pub actions: Vec<OwnedAction>,
     pub profile_blocks: Vec<OwnedProfileBlock>,
+    pub services: Vec<OwnedService>,
     pub registration_key: Option<String>,
 }
 
@@ -476,6 +485,29 @@ pub fn options(db: &Db) -> Result<BTreeMap<String, OptionValue>> {
     Ok(rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
 }
 
+/// In the order they were declared in, which is the order they start in.
+pub fn owned_services(db: &Db) -> Result<Vec<OwnedService>> {
+    if !db.has_schema(10) {
+        return Ok(Vec::new());
+    }
+    let mut statement = db
+        .conn()
+        .prepare("SELECT name, declared FROM service ORDER BY rowid")?;
+    let rows = statement.query_map([], |row| {
+        Ok(OwnedService {
+            name: row.get(0)?,
+            declared: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn owned_service(db: &Db, name: &str) -> Result<Option<OwnedService>> {
+    Ok(owned_services(db)?
+        .into_iter()
+        .find(|service| service.name.eq_ignore_ascii_case(name)))
+}
+
 /// Every owned resource, read together.
 pub fn owned(db: &Db, row: &InstallationRow) -> Result<Owned> {
     Ok(Owned {
@@ -489,6 +521,7 @@ pub fn owned(db: &Db, row: &InstallationRow) -> Result<Owned> {
         firewall_rules: owned_firewall_rules(db)?,
         actions: owned_actions(db)?,
         profile_blocks: owned_profile_blocks(db)?,
+        services: owned_services(db)?,
         registration_key: row.registration_key.clone(),
     })
 }

@@ -1259,6 +1259,7 @@ fn a_state_database_written_by_0_5_is_read_as_it_is_and_migrated_by_the_first_ru
                 DROP TABLE environment_variable;
                 DROP TABLE firewall_rule;
                 DROP TABLE profile_block;
+                DROP TABLE service;
                 ALTER TABLE operation DROP COLUMN restore_kind;
                 ALTER TABLE operation DROP COLUMN restore_data;
                 ALTER TABLE operation DROP COLUMN link_working_directory;

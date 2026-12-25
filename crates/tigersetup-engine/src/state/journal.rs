@@ -165,6 +165,21 @@ pub enum OpKind {
     /// its origin records; the undo puts back what it took.
     RemoveProfileBlock,
     KeepProfileBlock,
+    /// Takes a service out of Windows's hands for the transaction: started
+    /// neither at boot nor after a failure, and stopped. The undo record is
+    /// its whole configuration and whether it ran
+    /// (`resource::service::Before`); `value_data` is the service
+    /// (`resource::service::Spec`) for this and every other service
+    /// operation, and the target its name.
+    HoldService,
+    /// Creates the service, or gives an existing one its configuration —
+    /// `restore_data`, resolved by `prepare` from the declaration and what
+    /// somebody chose — still held.
+    SetService,
+    /// Starts the service where it has to run and hands it back to Windows.
+    ReleaseService,
+    DeleteService,
+    KeepService,
 }
 
 impl OpKind {
@@ -199,6 +214,11 @@ impl OpKind {
             OpKind::AddProfileBlock => "add_profile_block",
             OpKind::RemoveProfileBlock => "remove_profile_block",
             OpKind::KeepProfileBlock => "keep_profile_block",
+            OpKind::HoldService => "hold_service",
+            OpKind::SetService => "set_service",
+            OpKind::ReleaseService => "release_service",
+            OpKind::DeleteService => "delete_service",
+            OpKind::KeepService => "keep_service",
         }
     }
 
@@ -233,6 +253,11 @@ impl OpKind {
             "add_profile_block" => Ok(OpKind::AddProfileBlock),
             "remove_profile_block" => Ok(OpKind::RemoveProfileBlock),
             "keep_profile_block" => Ok(OpKind::KeepProfileBlock),
+            "hold_service" => Ok(OpKind::HoldService),
+            "set_service" => Ok(OpKind::SetService),
+            "release_service" => Ok(OpKind::ReleaseService),
+            "delete_service" => Ok(OpKind::DeleteService),
+            "keep_service" => Ok(OpKind::KeepService),
             other => Err(Error::new(
                 "journal_inconsistent",
                 format!("unknown operation kind {other:?}"),
@@ -244,6 +269,17 @@ impl OpKind {
     /// like every other operation, but nothing TigerSetup can put back.
     pub fn is_action(self) -> bool {
         matches!(self, OpKind::RunAction | OpKind::StoreAction)
+    }
+
+    pub fn is_service(self) -> bool {
+        matches!(
+            self,
+            OpKind::HoldService
+                | OpKind::SetService
+                | OpKind::ReleaseService
+                | OpKind::DeleteService
+                | OpKind::KeepService
+        )
     }
 
     /// Keeps mutate nothing and are never walked forward or back.
@@ -259,6 +295,7 @@ impl OpKind {
                 | OpKind::KeepEnvironmentVariable
                 | OpKind::KeepFirewallRule
                 | OpKind::KeepProfileBlock
+                | OpKind::KeepService
         )
     }
 
@@ -736,7 +773,7 @@ pub fn set_transaction_state(
 
 use crate::resource::profile::SKIPPED as PROFILE_SKIPPED;
 
-const OWNERSHIP_TABLES: [&str; 11] = [
+const OWNERSHIP_TABLES: [&str; 12] = [
     "file",
     "directory",
     "registry_key",
@@ -747,6 +784,7 @@ const OWNERSHIP_TABLES: [&str; 11] = [
     "firewall_rule",
     "action",
     "profile_block",
+    "service",
     "installation_option",
 ];
 
@@ -824,6 +862,9 @@ fn record_ownership(
     )?;
     let mut profile_block = sql.prepare(
         "INSERT OR REPLACE INTO profile_block (profile, marker, block, user_sid, origin, owned_since) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut service = sql.prepare(
+        "INSERT OR REPLACE INTO service (name, declared, owned_since) VALUES (?1, ?2, ?3)",
     )?;
     let text = |value: &Option<String>| value.clone().unwrap_or_default();
     for op in operations {
@@ -943,6 +984,10 @@ fn record_ownership(
                 ])?;
             }
             OpKind::AddProfileBlock | OpKind::KeepProfileBlock => {}
+            OpKind::SetService | OpKind::KeepService => {
+                service.execute(params![op.target, text(&op.value_data), txn.id])?;
+            }
+            OpKind::HoldService | OpKind::ReleaseService | OpKind::DeleteService => {}
             OpKind::RunAction => {}
             OpKind::RemoveProfileBlock => {}
             OpKind::RemoveFile

@@ -109,7 +109,7 @@ impl Error {
             | "option_value_invalid"
             | "known_folder_unavailable" => exit::INVALID,
             "firewall_requires_elevation" => exit::ELEVATION,
-            "package_in_use" => exit::IN_USE,
+            "package_in_use" | "service_dependents_running" => exit::IN_USE,
             "platform_unsupported" => exit::UNSUPPORTED_PLATFORM,
             _ => exit::ROLLED_BACK,
         }
@@ -533,6 +533,17 @@ fn transaction_info(txn: &TransactionRow, direction: Option<&'static str>) -> Tr
         to_version: txn.to_version.clone(),
         recovery_direction: direction,
     }
+}
+
+/// The services a recovery left stopped although they ran before the
+/// transaction it settled: the run that follows it starts them.
+fn services_wanted(recovery: &recovery::Recovery) -> Vec<String> {
+    recovery
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "service_not_restarted")
+        .filter_map(|finding| finding.path.clone())
+        .collect()
 }
 
 /// Attaches what a recovery did to the outcome: its summary, and its findings
@@ -970,6 +981,7 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
                 Some(row)
                     if row.version == package.version()
                         && options.options.is_empty()
+                        && services_wanted(&recovery).is_empty()
                         && (accepted.is_none() || accepted == row.accepted_license_sha256) =>
                 {
                     reporter.event(
@@ -1005,6 +1017,7 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
                         kind,
                         existing.as_ref(),
                         false,
+                        &services_wanted(&recovery),
                     )?
                 }
             };
@@ -1072,6 +1085,7 @@ pub fn repair(package: &Package, options: &RunOptions, sink: &mut dyn EventSink)
                 kind,
                 Some(&existing),
                 true,
+                &services_wanted(&recovery),
             )?;
             if outcome.outcome == "installed" {
                 let row = installation::read(&db)?.ok_or_else(|| {
@@ -1110,6 +1124,7 @@ fn reconcile_run(
     kind: TxnKind,
     existing: Option<&InstallationRow>,
     repair: bool,
+    services_wanted: &[String],
 ) -> Result<Outcome> {
     let install_root = match existing {
         Some(row) => {
@@ -1193,6 +1208,8 @@ fn reconcile_run(
         shortcut_folders: &shortcut_folders,
         firewall: firewall.as_ref(),
         profile_user: reach.user(),
+        services: &win::service::Store::from_env(),
+        services_wanted,
         actions: &actions,
         file_batches: &file_batches,
     })?;
@@ -1308,6 +1325,7 @@ fn run_installing_transaction(
     // changed nothing at all.
     let quiescence = restart::Quiescence::acquire(
         &restart::files_at_risk(&planned.operations, install_root),
+        &restart::held_services(&planned.operations),
         options.quiet,
         reporter,
     )?;
@@ -1368,6 +1386,20 @@ fn run_installing_transaction(
         );
     }
     Ok(outcome)
+}
+
+/// An owned service as the machine holds it now.
+fn service_info(record: &installation::OwnedService) -> Result<report::ServiceInfo> {
+    let services = win::service::Store::from_env();
+    let config = services.config(&record.name)?;
+    Ok(report::ServiceInfo {
+        name: record.name.clone(),
+        program: resource::service::Spec::deserialize(&record.declared)?.program,
+        state: services.status(&record.name)?.map(|s| s.state.as_str()),
+        start: config.as_ref().map(|c| c.start.as_str()),
+        account: config.as_ref().map(|c| c.account.clone()),
+        command_line: config.map(|c| c.command_line),
+    })
 }
 
 /// The firewall store this run may write, or `None` — logged once — when
@@ -1452,6 +1484,8 @@ pub fn uninstall(package: &Package, options: &RunOptions, sink: &mut dyn EventSi
                 shortcut_folders: &shortcut_folders,
                 firewall: firewall.as_ref(),
                 profile_user: reach.user(),
+                services: &win::service::Store::from_env(),
+                services_wanted: &[],
                 actions: &actions,
                 file_batches: &file_batches,
             })?;
@@ -1564,6 +1598,7 @@ fn run_uninstall_transaction(
 ) -> Result<Outcome> {
     let quiescence = restart::Quiescence::acquire(
         &restart::files_at_risk(&planned.operations, install_root),
+        &restart::held_services(&planned.operations),
         options.quiet,
         reporter,
     )?;
@@ -1988,6 +2023,21 @@ pub fn verify(package: &Package, options: &RunOptions) -> Result<VerifyReport> {
                 .push(Finding::named("firewall_rule_modified", rule.name.clone())),
         }
     }
+    let services = win::service::Store::from_env();
+    for record in &owned.services {
+        report.counts.services_checked += 1;
+        let spec = resource::service::Spec::deserialize(&record.declared)?;
+        match services.config(&record.name)? {
+            None => report
+                .findings
+                .push(Finding::named("service_missing", record.name.clone())),
+            Some(current) if spec.is_ours(&current) => report.counts.services_ok += 1,
+            Some(_) => report.findings.push(Finding::named(
+                "service_program_changed",
+                record.name.clone(),
+            )),
+        }
+    }
     for record in &owned.actions {
         let (Some(sha256), Some(file_name)) = (&record.artifact_sha256, &record.artifact_file)
         else {
@@ -2183,6 +2233,11 @@ pub fn inspect(package: &Package, options: &RunOptions) -> Result<InspectReport>
                             user_sid: b.user_sid.clone(),
                         })
                         .collect(),
+                    services: owned
+                        .services
+                        .iter()
+                        .map(service_info)
+                        .collect::<Result<_>>()?,
                 });
             }
             if let Some(txn) = journal::open_transaction(&db)? {

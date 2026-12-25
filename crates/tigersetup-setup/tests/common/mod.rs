@@ -878,6 +878,8 @@ pub struct Machine {
     pub registry_prefix: String,
     /// The JSON file that stands in for the Windows Firewall policy.
     pub firewall_store: PathBuf,
+    /// The JSON file that stands in for the Service Control Manager.
+    pub service_store: PathBuf,
     runs: u32,
 }
 
@@ -916,6 +918,16 @@ impl Started {
     /// Whether the run has already ended.
     pub fn ended(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// How the run is going, for a failure to say: its exit code, if it
+    /// ended, and its log so far.
+    pub fn describe(&mut self) -> String {
+        format!(
+            "{:?}\n{}",
+            self.child.try_wait(),
+            fs::read_to_string(&self.log).unwrap_or_else(|err| err.to_string())
+        )
     }
 }
 
@@ -985,6 +997,7 @@ impl Machine {
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ),
             firewall_store: dir.path().join("Firewall").join("rules.json"),
+            service_store: dir.path().join("Services").join("services.json"),
             _dir: dir,
             runs: 0,
         }
@@ -1375,6 +1388,10 @@ impl Machine {
             .env(
                 tigersetup_engine::win::firewall::TEST_STORE_VARIABLE,
                 &self.firewall_store,
+            )
+            .env(
+                tigersetup_engine::win::service::TEST_STORE_VARIABLE,
+                &self.service_store,
             );
         (command, log)
     }

@@ -58,6 +58,7 @@ use crate::txn::fault::{FaultInjector, FaultPoint};
 use crate::win::firewall::{Rule, Store};
 use crate::win::fs::{self, Inspection};
 use crate::win::registry::{self as winreg, Data, KeyPath, Roots};
+use crate::win::service;
 use crate::win::shortcut::Link;
 use crate::{Error, Result};
 
@@ -123,6 +124,8 @@ pub struct Executor<'a, 'r> {
     pub(crate) associations_changed: bool,
     /// The firewall store the transaction's rules go to.
     pub(crate) firewall: Store,
+    /// Where the transaction's services are.
+    pub(crate) services: service::Store,
     /// A client's cancellation flag, read at every operation boundary of the
     /// forward walk. A rollback and a recovery never read it: both must
     /// converge on a complete state.
@@ -139,6 +142,17 @@ pub struct Executor<'a, 'r> {
     applied_operations: u64,
     total_operations: u64,
     profile: WalkProfile,
+}
+
+/// Whether a client asked the run to stop; one without a client never does.
+pub(crate) struct CancelFlag(Option<Arc<AtomicBool>>);
+
+impl CancelFlag {
+    pub(crate) fn is_set(&self) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 /// `<state directory>\txn-<id>`.
@@ -362,6 +376,7 @@ impl<'a, 'r> Executor<'a, 'r> {
             environment_changed: false,
             associations_changed: false,
             firewall: Store::from_env(),
+            services: service::Store::from_env(),
             cancel: None,
             quiet: true,
             actions: Vec::new(),
@@ -395,9 +410,13 @@ impl<'a, 'r> Executor<'a, 'r> {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancel
-            .as_deref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        self.cancel_flag().is_set()
+    }
+
+    /// The client's cancellation flag, for a wait that borrows nothing of
+    /// the executor.
+    pub(crate) fn cancel_flag(&self) -> CancelFlag {
+        CancelFlag(self.cancel.clone())
     }
 
     pub fn transaction(&self) -> &TransactionRow {
@@ -486,9 +505,14 @@ impl<'a, 'r> Executor<'a, 'r> {
         let walk_started = Instant::now();
         let mut group: Vec<OperationRow> = Vec::new();
         let mut batches_in_group = 0usize;
+        let mut services_may_run = operations.iter().any(|op| op.kind == OpKind::HoldService);
         for op in operations {
             if op.state == OpState::Applied {
                 continue;
+            }
+            if services_may_run && !op.kind.is_action() && !op.kind.is_service() {
+                services_may_run = false;
+                self.stop_held_services()?;
             }
             let alone = op.batch.is_none()
                 || op.kind == OpKind::RunAction
@@ -821,6 +845,10 @@ impl<'a, 'r> Executor<'a, 'r> {
                     ..Undo::default()
                 }
             }
+            OpKind::HoldService
+            | OpKind::SetService
+            | OpKind::ReleaseService
+            | OpKind::DeleteService => self.prepare_service(&mut op)?,
             OpKind::KeepFile
             | OpKind::KeepDirectory
             | OpKind::KeepRegistryKey
@@ -829,7 +857,8 @@ impl<'a, 'r> Executor<'a, 'r> {
             | OpKind::KeepShortcut
             | OpKind::KeepEnvironmentVariable
             | OpKind::KeepFirewallRule
-            | OpKind::KeepProfileBlock => return Err(keep_reached(&op)),
+            | OpKind::KeepProfileBlock
+            | OpKind::KeepService => return Err(keep_reached(&op)),
         };
         op.state = OpState::Planned;
         op.previous_existed = Some(undo.existed);
@@ -1099,6 +1128,10 @@ impl<'a, 'r> Executor<'a, 'r> {
             }
             OpKind::RunAction => self.run_action(op),
             OpKind::StoreAction => self.store_action(op),
+            OpKind::HoldService
+            | OpKind::SetService
+            | OpKind::ReleaseService
+            | OpKind::DeleteService => self.mutate_service(op),
             // A profile that cannot be written — read-only, locked, a cloud
             // placeholder that is not available, a block someone damaged —
             // is skipped and reported: completion is not worth failing an
@@ -1154,7 +1187,8 @@ impl<'a, 'r> Executor<'a, 'r> {
             | OpKind::KeepShortcut
             | OpKind::KeepEnvironmentVariable
             | OpKind::KeepFirewallRule
-            | OpKind::KeepProfileBlock => Err(keep_reached(op)),
+            | OpKind::KeepProfileBlock
+            | OpKind::KeepService => Err(keep_reached(op)),
         }
     }
 
@@ -1360,7 +1394,11 @@ impl<'a, 'r> Executor<'a, 'r> {
             }
             // Every other mutation inspects its target before it acts, so
             // performing it again is how it is reconciled.
-            OpKind::CreateDirectory
+            OpKind::HoldService
+            | OpKind::SetService
+            | OpKind::ReleaseService
+            | OpKind::DeleteService
+            | OpKind::CreateDirectory
             | OpKind::RemoveDirectory
             | OpKind::CreateRegistryKey
             | OpKind::RemoveRegistryKey
@@ -1386,7 +1424,8 @@ impl<'a, 'r> Executor<'a, 'r> {
             | OpKind::KeepShortcut
             | OpKind::KeepEnvironmentVariable
             | OpKind::KeepFirewallRule
-            | OpKind::KeepProfileBlock => return Err(keep_reached(op)),
+            | OpKind::KeepProfileBlock
+            | OpKind::KeepService => return Err(keep_reached(op)),
         };
         if reapplied {
             self.reporter

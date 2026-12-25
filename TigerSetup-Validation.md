@@ -200,7 +200,15 @@ they write only under `target\`:
   others can write refused; machine scope; and a real `powershell.exe` and
   `pwsh` completing from the block in UTF-8, BOM-less and UTF-16 profiles
   with a non-ASCII path. The real accounts, desktops and shells are the lab's
-  completion rows (§5.3).
+  completion rows (§5.3);
+- Windows services (`TigerSetup-Design.md` §5.16) against a stand-in for the
+  Service Control Manager in a file, so that no test touches the services of
+  the machine it runs on: the whole lifecycle, the settings an administrator
+  changed, taking a service over, a stranger's service and running dependents
+  refused before anything changes, a start that fails; and an upgrade and an
+  uninstall interrupted at every operation and settled in both directions,
+  each ending with the service as one version has it and running if it ran.
+  The real Service Control Manager is the lab's service rows (§5.3).
 
 `cargo test --workspace` runs all of them; the process-level tests take several
 minutes.
@@ -720,6 +728,18 @@ renders from its own checkout, the manifest set's URLs and hashes, `winget
 validate` — is checked on the release's files before that row.
 
 ---
+
+**The service rows** (`lab/Invoke-ServiceRows.ps1`, package
+`packages/test-service`) prove Windows services on the real Service Control
+Manager, where the process-level tests have a stand-in: a service that takes
+longer to start and stop than its timeouts and reports progress; an upgrade
+whose service crashes as it starts, rolled back without a failure action
+starting it again; an administrator's start type kept; a rerun that leaves
+the service's process alone; an uninstall while another program holds the
+service open; a script's service taken over; and the power lost with the
+services held and with them released, recovered in each direction, with what
+Windows did at boot on record. They are release acceptance for a change that
+can reach them.
 
 ## 6. Required lifecycle scenarios
 

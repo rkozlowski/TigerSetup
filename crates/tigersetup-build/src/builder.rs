@@ -14,8 +14,8 @@ use tigersetup_format::metadata::{
     AppPath, ContextMenuTarget, ContextMenuVerb, Directory, Engine, EnvironmentVariable,
     File as MetaFile, FileAssociation, FirewallAction, FirewallDirection, FirewallProtocol,
     FirewallRule, Install, Launch, Legacy, Metadata, OptionChoice, OptionKind, Package, PathEntry,
-    Registration, RegistryKind, RegistryRoot, RegistryValue, Role, SCHEMA, Shortcut,
-    ShortcutLocation, UrlProtocol,
+    Registration, RegistryKind, RegistryRoot, RegistryValue, Role, SCHEMA, Service, ServiceStart,
+    Shortcut, ShortcutLocation, UrlProtocol,
 };
 use tigersetup_format::payload::{Compression, PayloadStats};
 use tigersetup_format::version::ProductVersion;
@@ -23,7 +23,7 @@ use tigersetup_format::{Installer, hex, sha256};
 
 use crate::fileset::{self, ResolvedFile};
 use crate::manifest::{
-    InstallerIcon, LoadedManifest, OptionDefault, install_relative, predicate_of,
+    self, InstallerIcon, LoadedManifest, OptionDefault, install_relative, predicate_of,
 };
 use crate::metadata::{self, ResolvedPackage};
 use crate::resource::{self, Identity};
@@ -373,6 +373,32 @@ pub fn metadata_for(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let services = manifest
+        .services
+        .iter()
+        .map(|s| -> Result<Service> {
+            let account = manifest::service_account(s.account.as_deref()).unwrap_or_default();
+            let start = manifest::service_start(s.start.as_deref()).unwrap_or_default();
+            let automatic = matches!(start, ServiceStart::Automatic | ServiceStart::Delayed);
+            Ok(Service {
+                name: s.name.clone(),
+                display_name: s.display_name.clone().unwrap_or_else(|| s.name.clone()),
+                description: s.description.clone(),
+                program: install_relative(&s.program)?,
+                arguments: s.arguments.clone(),
+                account: account as i32,
+                start: start as i32,
+                depends_on: s.depends_on.clone(),
+                preshutdown_timeout_seconds: s.preshutdown_timeout_seconds,
+                restart_after_seconds: s.restart_after_seconds.clone(),
+                reset_failures_after_seconds: s.reset_failures_after_seconds.unwrap_or(86_400),
+                start_on_install: s.start_on_install.unwrap_or(automatic),
+                start_timeout_seconds: s.start_timeout_seconds.unwrap_or(300),
+                stop_timeout_seconds: s.stop_timeout_seconds.unwrap_or(300),
+                when: predicate_of(s.when.as_ref(), None),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let registration = Registration {
         key_name: manifest.registration.key_name.clone().unwrap_or_default(),
         display_name: manifest
@@ -516,6 +542,7 @@ pub fn metadata_for(
         app_paths,
         context_menu_verbs,
         firewall_rules,
+        services,
         actions,
         // The index is written by composition, once the payload exists.
         payload: Vec::new(),

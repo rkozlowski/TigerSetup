@@ -10,6 +10,7 @@
 /packages/test-app/*/actions
 /packages/test-completion/stage/
 /packages/test-launch/stage/
+/packages/test-service/stage/
 /packages/TigerMarkView/source/
 /packages/TigerMarkView/publish/
 

@@ -24,48 +24,12 @@ pub const VALUE_NAME: &str = "Path";
 /// (a drive root keeps its one), lower-cased.
 pub fn normalize(entry: &str) -> String {
     let trimmed = entry.trim().trim_matches('"').trim();
-    let expanded = expand_environment(trimmed).replace('/', "\\");
+    let expanded = crate::win::env::expand(trimmed).replace('/', "\\");
     let mut out = expanded.trim_end_matches('\\').to_string();
     if out.len() == 2 && out.as_bytes()[1] == b':' {
         out.push('\\');
     }
     out.to_lowercase()
-}
-
-/// Expands `%VAR%` for comparison only, and deliberately not the way
-/// `identity::expand_template` does: that one resolves a package's own
-/// placeholders and refuses a name it does not know, because a bad template is
-/// a broken package. This one reads `PATH` entries other software wrote, where
-/// an unknown or unset variable is ordinary — so it leaves the text as it
-/// stands rather than failing, and two spellings of an entry still compare
-/// equal.
-fn expand_environment(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        match after.find('%') {
-            Some(end) if end > 0 => {
-                let name = &after[..end];
-                match std::env::var(name) {
-                    Ok(value) => out.push_str(&value),
-                    Err(_) => {
-                        out.push('%');
-                        out.push_str(name);
-                        out.push('%');
-                    }
-                }
-                rest = &after[end + 1..];
-            }
-            _ => {
-                out.push('%');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The segments of a `Path` text, empty ones included.

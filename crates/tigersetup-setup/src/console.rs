@@ -43,20 +43,31 @@ fn standard_handle(id: u32) -> HANDLE {
 /// rather than with redirected output. Does nothing when output is already
 /// redirected, and nothing when there is no parent console.
 pub fn attach_to_parent() {
-    let out_missing = missing(standard_handle(STD_OUTPUT_HANDLE));
-    let error_missing = missing(standard_handle(STD_ERROR_HANDLE));
+    let out = standard_handle(STD_OUTPUT_HANDLE);
+    let error = standard_handle(STD_ERROR_HANDLE);
+    let out_missing = missing(out);
+    let error_missing = missing(error);
     if !out_missing && !error_missing {
         return;
     }
     // A process that already has a console — inherited from the loader —
     // cannot attach to another; the console it has is the right one, and
     // `CONOUT$` opens on it. With no console at all, `CONOUT$` fails to
-    // open and nothing changes.
+    // open and nothing changes. Attaching replaces every standard handle,
+    // so one that was redirected is put back.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    if out_missing && let Some(handle) = open_console() {
+    if let Some(handle) = if out_missing {
+        open_console()
+    } else {
+        Some(out)
+    } {
         unsafe { SetStdHandle(STD_OUTPUT_HANDLE, handle) };
     }
-    if error_missing && let Some(handle) = open_console() {
+    if let Some(handle) = if error_missing {
+        open_console()
+    } else {
+        Some(error)
+    } {
         unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) };
     }
 }

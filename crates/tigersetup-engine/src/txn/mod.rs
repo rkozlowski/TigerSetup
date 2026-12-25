@@ -7,6 +7,7 @@ pub mod executor;
 pub mod fault;
 pub mod recovery;
 pub mod rollback;
+pub mod services;
 
 pub use executor::{Executor, ForwardStats, GROUP_BATCHES};
 pub use fault::{FaultAction, FaultInjector, FaultPoint, FaultSpec};

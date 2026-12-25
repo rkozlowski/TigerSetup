@@ -1,0 +1,40 @@
+# TigerSetupTestService: the fixture of the Windows-service lab rows
+# (lab/Invoke-ServiceRows.ps1). Two services run the release build's
+# TigerSetupTestAction.exe, the second depending on the first, and do what
+# their arguments say; Build-Package.ps1 builds the versions the rows need
+# from this file, replacing the @...@ words. Every identity is a test
+# identity.
+
+[package]
+id = "IT-Tiger.TigerSetupTestService"
+name = "TigerSetupTestService"
+version = "@VERSION@"
+publisher = "IT Tiger"
+
+[install]
+scopes = ["machine"]
+
+[[files]]
+source = "stage/**"
+
+#services
+[[services]]
+name = "TigerSetupTestServer"
+display_name = "TigerSetup test server"
+description = "Serves @VERSION@"
+program = "bin/server.exe"
+arguments = ["--service", "TigerSetupTestServer", "--log", "%PROGRAMDATA%\\TigerSetupServiceTest\\server.log", @SERVER@]
+restart_after_seconds = [1, 1]
+preshutdown_timeout_seconds = 30
+# Shorter than the server takes to start and to stop: what counts is that
+# it reports progress.
+start_timeout_seconds = 5
+stop_timeout_seconds = 5
+
+[[services]]
+name = "TigerSetupTestWorker"
+program = "bin/worker.exe"
+arguments = ["--service", "TigerSetupTestWorker", "--log", "%PROGRAMDATA%\\TigerSetupServiceTest\\worker.log"]
+account = "local-service"
+start = "delayed"
+depends_on = ["TigerSetupTestServer"]

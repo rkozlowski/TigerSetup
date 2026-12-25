@@ -149,10 +149,11 @@ use serde::Deserialize;
 use tigersetup_format::identity::{self, Scope};
 use tigersetup_format::metadata::{
     ActionFailurePolicy, ActionKind, ActionOperation, ActionPhase, ExistingScopePolicy, Predicate,
-    RegistryRoot, RegistryValue, is_sha256_hex, names_install_root, parse_bool,
-    validate_action_name, validate_dotted_version, validate_environment_name, validate_extension,
-    validate_option_name, validate_ports, validate_prog_id, validate_registration_key_name,
-    validate_registry_key, validate_relative_path, validate_scheme, validate_url, validate_verb,
+    RegistryRoot, RegistryValue, ServiceAccount, ServiceStart, is_sha256_hex, names_install_root,
+    parse_bool, validate_action_name, validate_dotted_version, validate_environment_name,
+    validate_extension, validate_option_name, validate_ports, validate_prog_id,
+    validate_registration_key_name, validate_registry_key, validate_relative_path, validate_scheme,
+    validate_url, validate_verb,
 };
 
 use tigersetup_format::version::ProductVersion;
@@ -198,6 +199,8 @@ pub struct Manifest {
     pub context_menu: Vec<ContextMenuEntry>,
     #[serde(default)]
     pub firewall: Vec<FirewallEntry>,
+    #[serde(default)]
+    pub services: Vec<ServiceEntry>,
     #[serde(default)]
     pub actions: Vec<ActionEntry>,
     #[serde(default)]
@@ -678,6 +681,69 @@ pub struct FirewallEntry {
     /// `80`, `8000-8010` or `80,443`; needs a protocol.
     pub local_ports: Option<String>,
     pub when: Option<PredicateDecl>,
+}
+
+/// A Windows service whose program the package installs
+/// (`TigerSetup-Design.md` §5.16).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceEntry {
+    /// The service's name to the Service Control Manager: its identity.
+    pub name: String,
+    /// Defaults to `name`.
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    /// Install-relative `.exe` the package installs.
+    pub program: String,
+    /// Passed as separate arguments; `%INSTALLROOT%`, `%VERSION%` and the
+    /// known folders expand.
+    #[serde(default)]
+    pub arguments: Vec<String>,
+    /// `virtual` (the default: `NT SERVICE\<name>`), `local-service`,
+    /// `network-service` or `local-system`.
+    pub account: Option<String>,
+    /// `automatic` (the default), `delayed`, `manual` or `disabled`.
+    pub start: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub preshutdown_timeout_seconds: u32,
+    /// Restart after the first, the second, ... failure, each after so many
+    /// seconds.
+    #[serde(default)]
+    pub restart_after_seconds: Vec<u32>,
+    /// Defaults to a day.
+    pub reset_failures_after_seconds: Option<u32>,
+    /// Defaults to whether Windows starts the service by itself.
+    pub start_on_install: Option<bool>,
+    /// How long a start may go without progress; defaults to 300.
+    pub start_timeout_seconds: Option<u32>,
+    /// How long a stop may go without progress; defaults to 300.
+    pub stop_timeout_seconds: Option<u32>,
+    pub when: Option<PredicateDecl>,
+}
+
+/// The account a manifest word names.
+pub fn service_account(word: Option<&str>) -> Option<ServiceAccount> {
+    Some(match word.unwrap_or("virtual") {
+        "virtual" => ServiceAccount::Virtual,
+        "local-service" => ServiceAccount::LocalService,
+        "network-service" => ServiceAccount::NetworkService,
+        "local-system" => ServiceAccount::LocalSystem,
+        _ => return None,
+    })
+}
+
+/// The start type a manifest word names.
+pub fn service_start(word: Option<&str>) -> Option<ServiceStart> {
+    Some(match word.unwrap_or("automatic") {
+        "automatic" => ServiceStart::Automatic,
+        "delayed" => ServiceStart::Delayed,
+        "manual" => ServiceStart::Manual,
+        "disabled" => ServiceStart::Disabled,
+        _ => return None,
+    })
 }
 
 /// A custom lifecycle action: a program TigerSetup starts at one phase of
@@ -1596,6 +1662,33 @@ impl Manifest {
             predicate_known(
                 &format!("context menu verb {}", verb.verb),
                 verb.when.as_ref(),
+                None,
+            )?;
+        }
+        for service in &self.services {
+            if service_account(service.account.as_deref()).is_none() {
+                return Err(invalid(format!(
+                    "service {}: account {:?} must be virtual, local-service, network-service or local-system",
+                    service.name,
+                    service.account.as_deref().unwrap_or_default()
+                )));
+            }
+            if service_start(service.start.as_deref()).is_none() {
+                return Err(invalid(format!(
+                    "service {}: start {:?} must be automatic, delayed, manual or disabled",
+                    service.name,
+                    service.start.as_deref().unwrap_or_default()
+                )));
+            }
+            if self.scopes().contains(&Scope::User) {
+                return Err(invalid(format!(
+                    "service {}: a service belongs to the machine, so install.scopes must be [\"machine\"]",
+                    service.name
+                )));
+            }
+            predicate_known(
+                &format!("service {}", service.name),
+                service.when.as_ref(),
                 None,
             )?;
         }

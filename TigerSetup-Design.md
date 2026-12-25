@@ -214,7 +214,7 @@ type), the licence text a person explicitly accepted (as the SHA-256 of its
 exact bytes, or nothing), the owned resources — files with their hashes,
 directories, registry keys and values, PATH entries, shortcuts, environment
 variables (with the value that was there before, for the restore), firewall
-rules (as written) — and the uninstall-phase custom actions the installation
+rules (as written), Windows services (as declared) — and the uninstall-phase custom actions the installation
 keeps for its own uninstall, each with its definition and the identity of
 the packaged program the state directory holds for it (§5.14). Option values
 follow one precedence everywhere — an
@@ -236,7 +236,7 @@ The tables are typed, one per concept, rather than generic JSON blobs:
 ```text
 installation   transaction   operation   installation_option   transaction_option
 file   directory   registry_key   registry_value   path_entry   shortcut
-environment_variable   firewall_rule   action
+environment_variable   firewall_rule   profile_block   service   action
 dependency_event     what the dependency phase observed — history, never ownership
 action_run           every custom action execution — evidence, never ownership
 ```
@@ -246,7 +246,7 @@ migrations in place: a mutating run migrates the database it opens; a
 read-only reader (`inspect`, `verify`, the wizard working out its flow)
 reads every schema back to the oldest one it understands, so an installation
 made by an earlier engine is described, not refused, until a mutating run
-migrates it. The current schema is 6: version 4 (0.6.0) added the
+migrates it. The current schema is 10: version 4 (0.6.0) added the
 environment-variable and firewall tables and made option values text,
 version 5 (0.7.0) added the `action` and `action_run` tables and nothing
 else, so a reader of a 0.6.0 database sees an installation with no actions
@@ -260,7 +260,9 @@ installed (`file.modified`, `operation.applied_modified`, §5.7), so a reader
 of an older database has no fingerprint to trust and hashes every file, as
 that engine did; version 8 (0.9.0) added the journal batch an operation
 transitions with (`operation.batch`, §5.4), so an operation an older engine
-journaled has none and is walked on its own, as that engine walked it.
+journaled has none and is walked on its own, as that engine walked it;
+version 9 (0.16.0) added the `profile_block` table (§5.15) and version 10
+(0.18.0) the `service` table (§5.16), each empty for an older installation.
 
 ### 5.4 Crash consistency
 
@@ -432,7 +434,7 @@ hash is the check that catches what neither covered.
 Every system mutation is a typed, known, journaled, reversible operation. Each
 resource kind — file, directory, registry key, registry value, PATH entry,
 environment variable, shortcut, firewall rule — has an install, a remove and
-a keep operation, and the Add/Remove Programs registration is registry values
+a keep operation, a Windows service has its own five (§5.16), and the Add/Remove Programs registration is registry values
 like any other:
 
 ```text
@@ -441,6 +443,7 @@ RemoveFile         RemoveDirectory     RemoveRegistryKey    RemoveRegistryValue 
 KeepFile           KeepDirectory       KeepRegistryKey      KeepRegistryValue    KeepPathEntry    KeepShortcut
 SetEnvironmentVariable       RestoreEnvironmentVariable      KeepEnvironmentVariable
 CreateFirewallRule           RemoveFirewallRule              KeepFirewallRule
+HoldService       SetService       ReleaseService       DeleteService       KeepService
 RunAction                    StoreAction
 ```
 
@@ -794,8 +797,8 @@ arguments = ["--background"]
   whoever starts it next.
 
 **What this asks of the application.** Respond promptly to the normal Windows
-close or session-ending request; a service stops cleanly through the Service
-Control Manager rather than being signalled directly. Release file handles as
+close or session-ending request; a service the package does not declare
+(§5.16) stops cleanly through the Service Control Manager. Release file handles as
 soon as shutdown begins — a lock held past that point is what turns a
 cooperating close into `package_in_use`. Save whatever state the next launch
 needs before exiting, since nothing asks again. Do not run a watchdog or
@@ -1296,6 +1299,112 @@ which runs a profile and a script the installer wrote locally.
 
 Changes take effect in new sessions; an open session keeps the completer it
 registered until it ends, and it stays silent once the executable is gone.
+
+### 5.16 Windows services
+
+A product that ships a Windows service declares it, and TigerSetup registers,
+configures, stops, starts, restores and removes it as an owned resource. The
+service's data, its database and its own upgrade steps stay the product's.
+
+```toml
+[[services]]
+name = "MyAppServer"                     # identity
+display_name = "MyApp Server"            # default: the name
+description = "Serves MyApp."
+program = "server/myapp-server.exe"      # an .exe the package installs
+arguments = ["run", "--data", "%PROGRAMDATA%\\MyApp"]
+account = "virtual"                      # default: NT SERVICE\MyAppServer
+start = "automatic"                      # default; "delayed" | "manual" | "disabled"
+```
+
+A service belongs to the machine, so every scope of the package must be
+`machine`. Its program is a file of the same package under the same `when`.
+A service may depend on others by name; one of the package's own must be
+declared earlier, because services start in declaration order and stop in the
+reverse. The accounts are the four that need no password — the service's own
+virtual account, `local-service`, `network-service`, `local-system` — so no
+credential is ever in a manifest or a log. The service SID is always enabled,
+so `NT SERVICE\<name>` can be given access whatever the account.
+
+**What the package decides, and what an administrator does.** The program,
+the display name, the description, the dependencies, the failure actions and
+the preshutdown time are facts of the package and are written every time. The
+account, the start type and the arguments are choices somebody may make on
+the machine: each is compared with what the installed version declared. Still
+that, it takes the new declaration; changed since, it stays, and the run says
+`service_setting_preserved` where the new version declares another value. The
+password of an account somebody set is never read and never lost: the
+configuration is changed in place.
+
+**Whose service it is** is decided by its program. A service of the declared
+name that runs the installed program is the product's — also one an earlier
+installer's script registered, which is taken over with its account, start
+type and arguments. One that runs something else belongs to somebody else: an
+installing run ends with `service_name_in_use` before it changes anything,
+and an uninstall leaves the service alone (`service_changed_preserved`).
+
+**One run.** The services are operations of the transaction, each with its
+undo record durable before the change:
+
+```text
+HoldService     each service, last declared first: stopped, not to be started by Windows
+                (pre-install actions)
+SetService      created, or changed to the new configuration, among the resources
+                (post-install actions)
+ReleaseService  started if it should run, waited for, then its start type and failure actions
+DeleteService   removed: the last thing an uninstall does
+KeepService     nothing about the installation changes, so the service is not touched
+```
+
+- **A held service stays stopped.** Holding sets an automatic service to
+  manual and takes its failure actions away before stopping it, so neither a
+  restart of Windows nor a recovery action starts a program whose files are
+  being replaced. The hold is over only when the process has let its program
+  file go. A pre-install action may start the service for its own work; it is
+  stopped again before the first file changes.
+- **A start or a stop may take as long as it says it does.** The timeouts
+  bound the time *without progress* — the checkpoint a service reports while
+  it starts or stops — so a database recovering for ten minutes is not a
+  failure, and one that says nothing is.
+- **An upgrade succeeds when the service runs.** A service that ran before
+  the run, or a new one with `start_on_install`, has to reach *running*;
+  otherwise the run ends with `service_start_failed` and rolls back. One
+  somebody had stopped is not started. A run that would change no file and no
+  setting and run no action leaves the services running.
+- **Rollback gives back the configuration the service had**, in full, with
+  the previous version's files under it, and starts it if it ran. Undo
+  begins by stopping the services, so no file is restored under a running
+  one. A previous version that will not start again does not stop the
+  rollback; it is reported (`service_not_restarted`).
+- **An uninstall removes the service last**, after the post-uninstall
+  actions, because removal is what cannot be undone exactly: a rolled-back
+  uninstall registers it again from its recorded configuration
+  (`service_recreated`). Windows keeps a removed service listed while any
+  program holds it open; the run waits for a while and then says so
+  (`service_delete_pending`), and an installation that finds one waits for it
+  to go.
+- **Dependents.** A running service of another product that depends on a held
+  one would be stopped with it, so the run ends first, naming it
+  (`service_dependents_running`).
+- **The Restart Manager is not asked about the services** (§5.10): it would
+  stop them a second time and start them at a time of its own.
+
+**After a power failure during an upgrade** the services stay stopped and
+manual until the next run of the product's installer or uninstaller settles
+the transaction. Starting them at boot could run a program of one version on
+files, or data, of the other.
+
+**Verify** reports a service that is gone (`service_missing`) or runs another
+program (`service_program_changed`), and nothing an administrator may have
+set. **Repair** registers a missing service again and writes the package's
+facts. `inspect --json` lists each service with its configuration and state.
+
+**What stays the product's.** Everything about data: a post-install action
+grants the service's account access, a pre-install action backs a database up
+or upgrades it. Such an action does not register, stop, or start the service
+to do so, and may change the account or the arguments only in place. Another
+service of the same program that the package does not declare is not
+TigerSetup's; if it runs, it is a program with the files open (§5.10).
 
 ---
 
@@ -2776,6 +2885,8 @@ installer needs. TigerSetup provides:
 - file associations, URL protocols, `App Paths` and classic context-menu
   verbs, registered as handlers rather than as defaults;
 - Windows Firewall rules for installed programs;
+- Windows services: registration, configuration, stopping and starting around
+  the change, rollback, repair and removal (§5.16);
 - custom lifecycle actions — a packaged or installed program, PowerShell or
   batch script run at pre-install, post-install, pre-uninstall or
   post-uninstall on the operations it names, under a bounded, recorded
@@ -2809,7 +2920,8 @@ installer needs. TigerSetup provides:
 Deliberately outside the product; each is added only on a concrete
 requirement:
 
-- Windows services;
+- Windows services in user scope, shared service processes, triggers, service
+  accounts with a password, and failure actions other than a restart;
 - ARM64;
 - automatic update system;
 - binary patching;

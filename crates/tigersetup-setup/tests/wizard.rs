@@ -181,10 +181,18 @@ fn wait_for_window(run: &mut Started, class: &'static str) -> HWND {
         if let Some(hwnd) = window_of(process, class) {
             return hwnd;
         }
-        assert!(!run.ended(), "the installer exited before showing a window");
+        if run.ended() {
+            panic!(
+                "the installer exited before showing a window: {}",
+                run.describe()
+            );
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("no {class} window appeared within {APPEARS_WITHIN:?}");
+    panic!(
+        "no {class} window appeared within {APPEARS_WITHIN:?}: {}",
+        run.describe()
+    );
 }
 
 /// The caption of a window or the label of a control, across processes.
@@ -353,10 +361,15 @@ fn wait_until(run: &mut Started, what: &str, within: Duration, mut ready: impl F
         if ready() {
             return;
         }
-        assert!(!run.ended(), "the installer exited before {what}");
+        if run.ended() {
+            panic!("the installer exited before {what}: {}", run.describe());
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("{what} did not happen within {within:?}");
+    panic!(
+        "{what} did not happen within {within:?}: {}",
+        run.describe()
+    );
 }
 
 /// Waits for a page, recognised by the control only that page shows.

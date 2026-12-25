@@ -18,7 +18,8 @@ pub use generated::{
     FileAssociation, FileBatch, FirewallAction, FirewallDirection, FirewallProtocol, FirewallRule,
     Install, InstallOption, Launch, Legacy, Metadata, OptionChoice, OptionKind, Package, PathEntry,
     PayloadEntry, Predicate, Quiescence, Registration, RegistryKind, RegistryRoot, RegistryValue,
-    Role, Scope as ScopeTag, ShellCompletion, Shortcut, ShortcutLocation, UrlProtocol,
+    Role, Scope as ScopeTag, Service, ServiceAccount, ServiceStart, ShellCompletion, Shortcut,
+    ShortcutLocation, UrlProtocol,
 };
 
 /// Whether a command name may be completed: what a person types at a prompt
@@ -1197,6 +1198,59 @@ impl Metadata {
                 "",
             )?;
         }
+        for (index, service) in self.services.iter().enumerate() {
+            validate_service(service)?;
+            if self.scopes().contains(&Scope::User) {
+                return Err(invalid(format!(
+                    "service {} needs a package whose only scope is machine",
+                    service.name
+                )));
+            }
+            let Some(program) = self
+                .files
+                .iter()
+                .find(|file| file.path.eq_ignore_ascii_case(&service.program))
+            else {
+                return Err(invalid(format!(
+                    "service {} runs {}, which is not a file the package installs",
+                    service.name, service.program
+                )));
+            };
+            if program.when.is_some() && program.when != service.when {
+                return Err(invalid(format!(
+                    "service {} runs {}, which is installed under another condition than the service",
+                    service.name, service.program
+                )));
+            }
+            let named = |name: &str| {
+                self.services
+                    .iter()
+                    .position(|other| other.name.eq_ignore_ascii_case(name))
+            };
+            if named(&service.name) != Some(index) {
+                return Err(invalid(format!(
+                    "service {} is declared twice",
+                    service.name
+                )));
+            }
+            // Declaration order is start order, so a service the package
+            // depends on itself comes first.
+            if let Some(late) = service
+                .depends_on
+                .iter()
+                .find(|name| named(name).is_some_and(|position| position >= index))
+            {
+                return Err(invalid(format!(
+                    "service {} depends on {late}, which must be declared before it",
+                    service.name
+                )));
+            }
+            predicate_known(
+                &format!("service {}", service.name),
+                service.when.as_ref(),
+                "",
+            )?;
+        }
         for value in &self.registry_values {
             predicate_known(
                 &format!("registry value {}\\{}", value.key, value.name),
@@ -1677,6 +1731,74 @@ fn validate_shortcut(shortcut: &Shortcut) -> Result<(), FormatError> {
     }
     if !shortcut.folder.is_empty() {
         validate_relative_path(&shortcut.folder)?;
+    }
+    Ok(())
+}
+
+/// Whether a name can be a service's: what the Service Control Manager
+/// allows, less the characters that would need quoting on a command line.
+fn is_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn validate_service(service: &Service) -> Result<(), FormatError> {
+    let invalid = |message: &str| {
+        FormatError::new(
+            "metadata_invalid",
+            format!("service {:?}: {message}", service.name),
+        )
+    };
+    if !is_service_name(&service.name) {
+        return Err(invalid(
+            "the name must be at most 80 letters, digits, '.', '-' and '_'",
+        ));
+    }
+    if service.display_name.trim().is_empty() || service.display_name.len() > 256 {
+        return Err(invalid("the display name is empty or too long"));
+    }
+    validate_relative_path(&service.program)?;
+    if !service.program.to_ascii_lowercase().ends_with(".exe") {
+        return Err(invalid("the program is not an .exe file"));
+    }
+    if service
+        .arguments
+        .iter()
+        .chain([&service.display_name, &service.description])
+        .any(|text| text.contains(|c: char| c.is_control()))
+    {
+        return Err(invalid("a text holds a control character"));
+    }
+    if matches!(
+        ServiceAccount::try_from(service.account),
+        Err(_) | Ok(ServiceAccount::Unspecified)
+    ) {
+        return Err(invalid("no account"));
+    }
+    match ServiceStart::try_from(service.start) {
+        Err(_) | Ok(ServiceStart::Unspecified) => return Err(invalid("no start type")),
+        Ok(ServiceStart::Disabled) if service.start_on_install => {
+            return Err(invalid("a disabled service cannot be started"));
+        }
+        Ok(_) => {}
+    }
+    if service.depends_on.iter().any(|name| !is_service_name(name)) {
+        return Err(invalid(
+            "depends_on holds something that is not a service name",
+        ));
+    }
+    let day = 86_400;
+    if service.start_timeout_seconds == 0
+        || service.stop_timeout_seconds == 0
+        || service.start_timeout_seconds > day
+        || service.stop_timeout_seconds > day
+        || service.preshutdown_timeout_seconds > day
+        || service.restart_after_seconds.iter().any(|s| *s > day)
+    {
+        return Err(invalid("a time is zero or longer than a day"));
     }
     Ok(())
 }

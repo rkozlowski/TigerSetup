@@ -15,4 +15,5 @@ pub mod predicate;
 pub mod profile;
 pub mod registration;
 pub mod registry;
+pub mod service;
 pub mod shortcut;

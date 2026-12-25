@@ -46,6 +46,7 @@ use crate::resource::completion::{self, DesiredProfileBlock, Reach};
 use crate::resource::environment::DesiredVariable;
 use crate::resource::predicate::{self, Options};
 use crate::resource::registry::DesiredValue;
+use crate::resource::service::{self, Spec};
 use crate::resource::shortcut::DesiredShortcut;
 use crate::resource::{
     directory, environment, firewall, integration, path, profile, registration, registry, shortcut,
@@ -56,6 +57,7 @@ use crate::state::journal::OpKind;
 use crate::win::firewall::{Rule, Store};
 use crate::win::fs::{self, Inspection};
 use crate::win::registry::{self as winreg, Data, KeyPath, Roots};
+use crate::win::service as winservice;
 use crate::win::shortcut::{Link, LinkInspection};
 use crate::{Error, Result};
 
@@ -294,6 +296,14 @@ impl PlannedOperation {
         }
     }
 
+    fn service(kind: OpKind, spec: &Spec) -> PlannedOperation {
+        PlannedOperation {
+            value_kind: Some(service::VALUE_KIND.to_string()),
+            value_data: Some(spec.serialize()),
+            ..PlannedOperation::new(kind, spec.config.name.clone())
+        }
+    }
+
     fn firewall_rule(kind: OpKind, rule: &Rule) -> PlannedOperation {
         PlannedOperation {
             value_kind: Some("firewall_rule".to_string()),
@@ -453,6 +463,8 @@ pub struct Desired {
     pub firewall_rules: Vec<Rule>,
     /// The PowerShell completion blocks for the installing user's profiles.
     pub profile_blocks: Vec<DesiredProfileBlock>,
+    /// The Windows services, in the order they start in.
+    pub services: Vec<Spec>,
     pub registration_key: KeyPath,
     pub registration_values: Vec<DesiredValue>,
     /// The declared integrations as compiled, for the reports.
@@ -575,6 +587,7 @@ pub fn desired(
         environment_variables: environment::desired(metadata, options, &locations, install_root),
         shortcuts,
         firewall_rules: firewall::desired(metadata, options, install_root)?,
+        services: service::desired(metadata, options, install_root)?,
         registration_key,
         registration_values,
         integrations: integrations.items,
@@ -637,6 +650,11 @@ pub struct Reconcile<'a> {
     /// when it may edit none: a block owned for another account is carried
     /// forward untouched, and an uninstall leaves it inert.
     pub profile_user: Option<&'a str>,
+    /// Where the machine's services are.
+    pub services: &'a winservice::Store,
+    /// Services that have to run after this run although they do not now:
+    /// the recovery before it could not start them again.
+    pub services_wanted: &'a [String],
     /// The custom actions of this run: what runs before the resource
     /// operations, what runs after them, and what an installing run
     /// records for the uninstall.
@@ -1064,6 +1082,8 @@ pub fn reconcile(mut input: Reconcile<'_>) -> Result<Plan> {
     let mut firewall_removals = Vec::new();
     reconcile_firewall(&input, owned, &mut plan, &mut firewall_removals)?;
 
+    let services_at = plan.operations.len();
+
     // Registration: the key, then its values, last of the forward order —
     // a registration means "installed" to Windows.
     let mut registration_value_removals = Vec::new();
@@ -1167,6 +1187,7 @@ pub fn reconcile(mut input: Reconcile<'_>) -> Result<Plan> {
         plan.operations
             .push(PlannedOperation::action(OpKind::RunAction, action));
     }
+    reconcile_services(&input, services_at, &mut plan)?;
     assign_batches(&mut plan.operations, input.file_batches);
     Ok(plan)
 }
@@ -1312,6 +1333,150 @@ fn reconcile_profile_blocks(
                 .push(Finding::at("profile_block_damaged_preserved", &path)),
         }
     }
+}
+
+/// Holds, sets and releases the declared services, and deletes the owned
+/// ones that are not wanted any more, around the operations already
+/// planned: the holds before everything, in the reverse of the order the
+/// services start in; the configurations at `services_at`, among the
+/// resources; the releases and then the deletions after everything.
+///
+/// A run that changes no file, runs no action and finds every service as it
+/// would leave it does not touch them: they go on running.
+fn reconcile_services(input: &Reconcile<'_>, services_at: usize, plan: &mut Plan) -> Result<()> {
+    let desired: &[Spec] = input.desired.map(|d| &d.services[..]).unwrap_or(&[]);
+    let owned: Vec<Spec> = input
+        .owned
+        .services
+        .iter()
+        .map(|record| {
+            let spec = Spec::deserialize(&record.declared)?;
+            spec.confine(input.install_root)?;
+            Ok(spec)
+        })
+        .collect::<Result<_>>()?;
+    if desired.is_empty() && owned.is_empty() {
+        return Ok(());
+    }
+    let same = |a: &Spec, b: &Spec| a.config.name.eq_ignore_ascii_case(&b.config.name);
+    let wanted = |spec: &Spec| {
+        input
+            .services_wanted
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&spec.config.name))
+    };
+    // What the machine holds, and the holds that take, in start order.
+    let mut held: Vec<Spec> = Vec::new();
+    let mut undisturbed = !plan.operations.iter().any(|op| {
+        matches!(
+            op.kind,
+            OpKind::InstallFile | OpKind::RemoveFile | OpKind::RunAction
+        )
+    });
+    for spec in desired {
+        let last = owned.iter().find(|last| same(last, spec));
+        // One a recovery could not start again is started by this run.
+        undisturbed &= !wanted(spec);
+        match input.services.config(&spec.config.name)? {
+            None => {
+                undisturbed = false;
+                if input.repair && last.is_some() {
+                    plan.findings
+                        .push(Finding::named("service_repaired", &spec.config.name));
+                }
+            }
+            Some(current) => {
+                // The program it runs now, which this version may have
+                // moved, is the one that has to let go.
+                let program = match last {
+                    _ if spec.is_ours(&current) => &spec.program,
+                    Some(last) if last.is_ours(&current) => &last.program,
+                    _ => return Err(Spec::name_in_use(&current)),
+                };
+                undisturbed &= service::merged(spec, last, Some(&current)).0 == current;
+                held.push(Spec {
+                    program: program.clone(),
+                    ..spec.clone()
+                });
+            }
+        }
+    }
+    let mut dropped: Vec<&Spec> = Vec::new();
+    for last in &owned {
+        if desired.iter().any(|spec| same(spec, last)) {
+            continue;
+        }
+        let name = &last.config.name;
+        match input.services.config(name)? {
+            None => plan.findings.push(Finding::named("service_missing", name)),
+            Some(current) if !last.is_ours(&current) => plan
+                .findings
+                .push(Finding::named("service_changed_preserved", name)),
+            Some(_) => {
+                undisturbed = false;
+                held.push(last.clone());
+                dropped.push(last);
+            }
+        }
+    }
+    if undisturbed {
+        plan.operations.extend(
+            desired
+                .iter()
+                .map(|spec| PlannedOperation::service(OpKind::KeepService, spec)),
+        );
+        return Ok(());
+    }
+    for spec in &held {
+        let others: Vec<String> = input
+            .services
+            .running_dependents(&spec.config.name)?
+            .into_iter()
+            .filter(|name| {
+                !held
+                    .iter()
+                    .any(|spec| spec.config.name.eq_ignore_ascii_case(name))
+            })
+            .collect();
+        if !others.is_empty() {
+            return Err(Error::new(
+                "service_dependents_running",
+                format!(
+                    "service {} has to be stopped, and these running services depend on it: {}",
+                    spec.config.name,
+                    others.join(", ")
+                ),
+            ));
+        }
+    }
+    plan.counts.resource_operations += desired.len() + dropped.len();
+    plan.operations.splice(
+        services_at..services_at,
+        desired
+            .iter()
+            .map(|spec| PlannedOperation::service(OpKind::SetService, spec)),
+    );
+    let holds: Vec<PlannedOperation> = held
+        .iter()
+        .rev()
+        .map(|spec| PlannedOperation {
+            value_name: wanted(spec).then(|| crate::txn::services::SHOULD_RUN.to_string()),
+            ..PlannedOperation::service(OpKind::HoldService, spec)
+        })
+        .collect();
+    plan.operations.splice(0..0, holds);
+    plan.operations.extend(
+        desired
+            .iter()
+            .map(|spec| PlannedOperation::service(OpKind::ReleaseService, spec)),
+    );
+    plan.operations.extend(
+        dropped
+            .iter()
+            .rev()
+            .map(|spec| PlannedOperation::service(OpKind::DeleteService, spec)),
+    );
+    Ok(())
 }
 
 /// Keeps, creates, rewrites or removes firewall rules. A run that may not
@@ -1717,6 +1882,12 @@ fn remove_directories(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine without services.
+    fn no_services() -> winservice::Store {
+        winservice::Store::File(PathBuf::from("no-services.json"))
+    }
+
     use crate::state::installation::{
         OwnedPathEntry, OwnedRegistryKey, OwnedRegistryValue, OwnedShortcut,
     };
@@ -1992,6 +2163,8 @@ mod tests {
             shortcut_folders: &shortcut_folders(&dir),
             firewall: None,
             profile_user: None,
+            services: &no_services(),
+            services_wanted: &[],
             actions: &ActionPlan::default(),
             file_batches: &FileBatchIndex::default(),
         })
@@ -2052,6 +2225,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), b"aa").unwrap();
         std::fs::write(root.join("b\\deep\\z.txt"), b"changed").unwrap();
         let owned = Owned {
+            services: Vec::new(),
             actions: Vec::new(),
             files: vec![
                 OwnedFile {
@@ -2105,6 +2279,8 @@ mod tests {
             shortcut_folders: &shortcut_folders(&dir),
             firewall: None,
             profile_user: None,
+            services: &no_services(),
+            services_wanted: &[],
             actions: &ActionPlan::default(),
             file_batches: &FileBatchIndex::default(),
         })
@@ -2177,6 +2353,7 @@ mod tests {
         .unwrap();
 
         let owned = Owned {
+            services: Vec::new(),
             environment_variables: vec![],
             firewall_rules: vec![],
             profile_blocks: vec![],
@@ -2302,6 +2479,8 @@ mod tests {
             shortcut_folders: &shortcut_folders(&dir),
             firewall: None,
             profile_user: None,
+            services: &no_services(),
+            services_wanted: &[],
             actions: &ActionPlan::default(),
             file_batches: &FileBatchIndex::default(),
         })
@@ -2363,6 +2542,7 @@ mod tests {
         .unwrap();
 
         let desired = Desired {
+            services: Vec::new(),
             locations: scope::locations(Scope::User),
             directories: vec![],
             files: vec![],
@@ -2398,6 +2578,7 @@ mod tests {
             findings: vec![],
         };
         let owned = Owned {
+            services: Vec::new(),
             registry_keys: vec![OwnedRegistryKey {
                 key: product.to_string(),
                 created: true,
@@ -2416,6 +2597,8 @@ mod tests {
             shortcut_folders: &shortcut_folders(&dir),
             firewall: None,
             profile_user: None,
+            services: &no_services(),
+            services_wanted: &[],
             actions: &ActionPlan::default(),
             file_batches: &FileBatchIndex::default(),
         })
@@ -2477,6 +2660,7 @@ mod tests {
         .unwrap();
         let fresh = KeyPath::parse("HKLM\\SYSTEM\\TigerSetupTest\\Sub").unwrap();
         let mut desired = Desired {
+            services: Vec::new(),
             locations: scope::locations(Scope::Machine),
             directories: vec![],
             files: vec![],
@@ -2518,6 +2702,8 @@ mod tests {
                 shortcut_folders: &shortcut_folders(&dir),
                 firewall: None,
                 profile_user: None,
+                services: &no_services(),
+                services_wanted: &[],
                 actions: &ActionPlan::default(),
                 file_batches: &FileBatchIndex::default(),
             })
@@ -2558,6 +2744,7 @@ mod tests {
         winreg::create_key(&test.roots, &fresh).unwrap();
         winreg::write_value(&test.roots, &fresh, "Marker", &Data::String("x".into())).unwrap();
         let owned = Owned {
+            services: Vec::new(),
             registry_keys: vec![
                 OwnedRegistryKey {
                     key: "HKLM\\SYSTEM\\TigerSetupTest".into(),
@@ -2837,6 +3024,7 @@ mod tests {
         std::fs::write(root.join("old\\gone.txt"), b"gone").unwrap();
         std::fs::write(root.join("old\\edited.txt"), b"user edit").unwrap();
         let owned = Owned {
+            services: Vec::new(),
             files: vec![
                 OwnedFile {
                     path: "same.txt".into(),
@@ -2915,6 +3103,8 @@ mod tests {
                 shortcut_folders: &shortcut_folders(&dir),
                 firewall: None,
                 profile_user: None,
+                services: &no_services(),
+                services_wanted: &[],
                 actions: &ActionPlan::default(),
                 file_batches: &FileBatchIndex::default(),
             })

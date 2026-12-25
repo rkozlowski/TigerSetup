@@ -329,6 +329,10 @@ arguments = ["-Root", "%INSTALLROOT%"]
 timeout_seconds = 120                  # default 300
 on_failure = "fail"                    # "fail" (default) | "continue"
 
+[[services]]                           # a Windows service — see Windows services; machine scope only
+name = "MyAppServer"
+program = "server/myapp-server.exe"
+
 [launch]                               # the completion page's "Launch MyApp" — see Launch after install
 executable = "MyApp.exe"               # an installed .exe; started as the signed-in user, never elevated
 arguments = ["--welcome"]              # separate arguments; %INSTALLROOT%, %VERSION% and the known folders expand
@@ -366,7 +370,7 @@ short_description = "Does the thing."
 
 Every optional resource — `[[files]]`, `[[shortcuts]]`, `[[path]]`,
 `[[registry]]`, `[[environment]]`, the integrations, `[[firewall]]`,
-`[[actions]]` and `[[dependencies]]` — takes the same one predicate,
+`[[services]]`, `[[actions]]` and `[[dependencies]]` — takes the same one predicate,
 `when = { option = "<name>", equals = <value> }`: a boolean for a boolean
 option, a value for a choice.
 There is deliberately nothing more; a resource wanted under two values is
@@ -582,8 +586,7 @@ registered — so an upgrade of a thousand files nobody has open costs the
 Restart Manager nothing.
 
 To upgrade cleanly, an application should respond promptly to the normal
-Windows close/session-ending request (a service stops cleanly through the
-Service Control Manager instead), release its file handles promptly, save
+Windows close/session-ending request, release its file handles promptly, save
 whatever state it needs before exiting, and avoid a watchdog or
 background-helper that relaunches it while it is being closed for servicing.
 An application that wants Restart Manager to bring it back afterwards calls
@@ -803,12 +806,62 @@ can write to — is never loaded (`completion_script_writable_by_others`).
 `verify` checks the blocks, `inspect` lists them under `owned.profile_blocks`,
 and `TigerSetup-Design.md` §5.15 has the whole contract.
 
+## Windows services
+
+Declare the service your product ships; no script registers, stops or removes
+it. The package must be machine-scope only.
+
+```toml
+[[services]]
+name = "MyAppServer"                          # the service name
+display_name = "MyApp Server"                 # default: the name
+description = "Serves MyApp."
+program = "server/myapp-server.exe"           # an .exe the package installs
+arguments = ["run", "--data", "%PROGRAMDATA%\\MyApp"]
+account = "virtual"                           # default: NT SERVICE\MyAppServer; "local-service" | "network-service" | "local-system"
+start = "automatic"                           # default; "delayed" | "manual" | "disabled"
+depends_on = ["Tcpip"]                        # services that must run first
+restart_after_seconds = [10, 60]              # restart after the first and the second failure; default: never
+reset_failures_after_seconds = 86400          # default: forget failures after a day
+preshutdown_timeout_seconds = 180             # default: Windows's own
+start_on_install = true                       # default: true for "automatic" and "delayed"
+start_timeout_seconds = 300                   # default: how long a start may go without progress
+stop_timeout_seconds = 300                    # default: the same for a stop
+```
+
+- **Upgrade, reinstall and repair** stop the service before the first file
+  changes and start it afterwards if it was running. If it does not reach
+  *running*, the run ends with `service_start_failed` and the previous
+  version comes back, its service running again.
+- **Changes made on the machine stay**: an account, a start type or arguments
+  an administrator set are kept through upgrades. Everything else is the
+  package's.
+- **A service an earlier installer registered** under the same name with the
+  same program is taken over as it is configured. A service of that name with
+  another program is not touched, and the run ends with `service_name_in_use`.
+- **Uninstall** stops and removes the service. Its data is yours to keep or
+  remove.
+- A service that takes long to start or stop should report progress
+  (`SetServiceStatus` with a rising checkpoint); the timeouts only bound the
+  time without any.
+- For work around the service, such as granting its account access to a
+  folder or upgrading a database, use a custom action. TigerSetup has the
+  service stopped when a `pre-install` action runs and starts it after the
+  `post-install` ones.
+- After a power failure during an upgrade, the service stays stopped until
+  the installer or the uninstaller is run again and settles the interrupted
+  run.
+
+`verify` reports a missing service, `inspect --json` shows its configuration
+and state, and [`TigerSetup-Design.md` §5.16](TigerSetup-Design.md#516-windows-services)
+has the whole contract.
+
 ## Custom actions
 
 Everything above is a typed resource: TigerSetup owns it, journals it, rolls
 it back, verifies it, repairs it and removes it. Some products also need work
-no typed resource can express — building a cache, registering with a service
-the product ships, migrating a settings store, removing what the product
+no typed resource can express — building a cache, preparing the data of a
+service the product ships, migrating a settings store, removing what the product
 generated while it ran. A **custom action** is the way to do that work: a
 program TigerSetup packages and verifies, starts at a defined point of the
 run under a controlled envelope, and records. Prefer a typed resource

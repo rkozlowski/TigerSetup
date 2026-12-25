@@ -2055,3 +2055,33 @@ first command — which the lab does not yet meet.
 
 **Generalization candidate:** TigerWinLab's online readiness could include
 name resolution, which every consumer that downloads in its first step needs.
+
+## What outlives a run must name only what is that run's own
+
+**Area:** the uninstaller's self-deletion (`crates/tigersetup-setup/src/main.rs`,
+`schedule_self_deletion`), anything else that acts after its process has ended
+
+**Status:** Active
+
+**Symptom:** a Server 2019 matrix row failed in its last phase with "the
+registered uninstaller … does not exist". Every engine log was perfect: the
+upgrade before it had written `uninstall.exe` and committed. The code was not
+new: the race had been there for several releases and the row had passed.
+
+**Cause:** the script an uninstall leaves behind to delete its temporary copy
+retries for as long as any of its files is held, and one of the files it named
+was the uninstaller's installed path. That file had already been moved away, so
+naming it did nothing — until the product was installed again within the
+retry, and the script deleted the new installation's uninstaller. An antivirus
+scan of the temporary copy is all it takes to stretch the retry. A regression
+test that only installed again quickly passed **without** the fix: the overlap
+had to be made certain, by holding the first run's file open.
+
+**Do not:** give detached cleanup a path another installation can come to own,
+and do not rerun a lifecycle row in the hope of a pass while a file that went
+missing has no explanation.
+
+**Use instead:** hand such a script only the files that are still there to be
+deleted when it starts, and unique names wherever there is a choice.
+
+**Prevented by:** `an_installation_right_after_an_uninstallation_keeps_its_uninstaller`.

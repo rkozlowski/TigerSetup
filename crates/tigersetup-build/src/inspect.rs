@@ -14,7 +14,7 @@ use tigersetup_format::identity::Scope;
 use tigersetup_format::metadata::{
     AcquisitionSource, ContextMenuTarget, DetectorKind, ExistingScopePolicy, FirewallAction,
     FirewallDirection, FirewallProtocol, Metadata, OptionKind, Predicate, RegistryKind, Role,
-    ShortcutLocation,
+    ServiceAccount, ServiceStart, ShortcutLocation,
 };
 use tigersetup_format::{Installer, hex, sha256};
 
@@ -356,6 +356,39 @@ fn firewall_rules_json(metadata: &Metadata) -> Vec<Value> {
         .collect()
 }
 
+fn services_json(metadata: &Metadata) -> Vec<Value> {
+    metadata
+        .services
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name, "display_name": s.display_name, "description": s.description,
+                "program": s.program, "arguments": s.arguments,
+                "account": match s.account() {
+                    ServiceAccount::LocalService => "local-service",
+                    ServiceAccount::NetworkService => "network-service",
+                    ServiceAccount::LocalSystem => "local-system",
+                    _ => "virtual",
+                },
+                "start": match s.start() {
+                    ServiceStart::Delayed => "delayed",
+                    ServiceStart::Manual => "manual",
+                    ServiceStart::Disabled => "disabled",
+                    _ => "automatic",
+                },
+                "depends_on": s.depends_on,
+                "preshutdown_timeout_seconds": s.preshutdown_timeout_seconds,
+                "restart_after_seconds": s.restart_after_seconds,
+                "reset_failures_after_seconds": s.reset_failures_after_seconds,
+                "start_on_install": s.start_on_install,
+                "start_timeout_seconds": s.start_timeout_seconds,
+                "stop_timeout_seconds": s.stop_timeout_seconds,
+                "when": predicate_json(s.when.as_ref(), ""),
+            })
+        })
+        .collect()
+}
+
 /// The declared custom actions, in declaration order, with the identity
 /// of every packaged program so that a reader can see what an installer
 /// will run and verify the bytes it carries for it.
@@ -553,6 +586,7 @@ pub fn metadata_json(metadata: &Metadata) -> Value {
         "app_paths": app_paths_json(metadata),
         "context_menu_verbs": context_menu_json(metadata),
         "firewall_rules": firewall_rules_json(metadata),
+        "services": services_json(metadata),
         "actions": actions_json(metadata),
         "quiescence": quiescence_json(metadata),
         "file_batches": file_batches_json(metadata),
@@ -871,6 +905,7 @@ impl Inspection {
             "app_paths": app_paths_json(metadata),
             "context_menu_verbs": context_menu_json(metadata),
             "firewall_rules": firewall_rules_json(metadata),
+            "services": services_json(metadata),
             "actions": actions_json(metadata),
             "quiescence": quiescence_json(metadata),
             "launch": launch_json(metadata),

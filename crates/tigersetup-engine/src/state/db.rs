@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::{Error, Result};
 
 /// Schema version this engine writes.
-pub const SCHEMA_VERSION: i32 = 9;
+pub const SCHEMA_VERSION: i32 = 10;
 
 /// The oldest schema the readers understand without a migration: version 2
 /// has every typed table; version 3 only adds nullable columns to it, and
@@ -251,6 +251,7 @@ impl Db {
                 (7, SCHEMA_V7),
                 (8, SCHEMA_V8),
                 (9, SCHEMA_V9),
+                (10, SCHEMA_V10),
             ] {
                 if version < target {
                     self.commit_unit(|txn| {
@@ -573,6 +574,18 @@ CREATE TABLE profile_block (
     origin      TEXT NOT NULL,
     owned_since TEXT NOT NULL REFERENCES "transaction"(id),
     PRIMARY KEY (profile, marker)
+);
+"#;
+
+/// Schema version 10: the Windows services an installation owns — the name
+/// and the declaration it was installed with (`resource::service::Spec`),
+/// which is what a later run compares the machine and its own declaration
+/// with.
+pub const SCHEMA_V10: &str = r#"
+CREATE TABLE service (
+    name        TEXT PRIMARY KEY COLLATE NOCASE,
+    declared    TEXT NOT NULL,
+    owned_since TEXT NOT NULL REFERENCES "transaction"(id)
 );
 "#;
 

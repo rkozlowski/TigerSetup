@@ -22,6 +22,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_RestartManager",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -35,7 +36,7 @@ serde_json = { workspace = true }
 
 [features]
 # The redirections the process-level tests use to run against an isolated
-# machine (`win::registry`, `win::env`, `win::firewall`). Off in every release
+# machine (`win::registry`, `win::env`, `win::firewall`, `win::service`). Off in every release
 # build: an engine built without it reads none of them.
 test-seams = []
 

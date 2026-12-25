@@ -109,3 +109,33 @@ fn the_same_version_written_another_way_is_a_reinstall_that_takes_the_new_text()
     assert_eq!(repair.json()["transaction"]["kind"], "repair");
     assert_eq!(repair.json()["installation"]["version"], "1.2.3");
 }
+
+/// A console window's own `cmd` hands the program it starts the redirected
+/// file and nothing for standard error, so the program attaches to the
+/// console — which must not cost it the file.
+#[test]
+fn output_redirected_in_a_console_window_reaches_its_file() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let installer = package("redirected", "1.0.0");
+    let dir = installer.parent().unwrap();
+    let script = dir.join("redirected.cmd");
+    std::fs::write(
+        &script,
+        format!(
+            "@\"{}\" verify --scope user --json > \"%~dp0verify.json\" 2> CON\r\n",
+            installer.display()
+        ),
+    )
+    .unwrap();
+    // The console is the script's own, hidden, not the test runner's.
+    let status = std::process::Command::new("cmd.exe")
+        .arg("/c")
+        .arg(&script)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .unwrap();
+    let written = std::fs::read_to_string(dir.join("verify.json")).unwrap();
+    assert!(written.contains("\"status\""), "{status}: {written:?}");
+}

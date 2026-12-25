@@ -122,6 +122,10 @@ pub struct HolderInfo {
     /// What the Restart Manager can do with it, which is why a holder that
     /// refuses to close and one Windows could never ask read differently.
     pub kind: HolderKind,
+    /// The service the process is, to the Service Control Manager; empty
+    /// for anything else.
+    #[serde(skip)]
+    pub service: String,
     /// When the process started, as Windows reports it, so that a process id
     /// reused after the holder exits is not mistaken for the holder. It is the
     /// second half of the identity the Restart Manager itself uses, and it is
@@ -665,6 +669,27 @@ pub struct OwnedResources {
     /// The PowerShell completion blocks in the installing user's profiles.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profile_blocks: Vec<ProfileBlockInfo>,
+    /// The Windows services, as the machine holds them now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceInfo>,
+}
+
+/// One owned Windows service. Everything but the name and the program is
+/// what the machine says and is absent when it has no such service.
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceInfo {
+    pub name: String,
+    pub program: String,
+    /// `stopped`, `running`, `start_pending`, ...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<&'static str>,
+    /// `automatic`, `delayed`, `manual` or `disabled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_line: Option<String>,
 }
 
 /// One owned PowerShell completion block: the profile, the block's marker
@@ -762,6 +787,8 @@ pub struct VerifyCounts {
     pub action_programs_ok: u64,
     pub profile_blocks_checked: u64,
     pub profile_blocks_ok: u64,
+    pub services_checked: u64,
+    pub services_ok: u64,
 }
 
 /// `verify --json`.

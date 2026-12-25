@@ -86,6 +86,9 @@ message Metadata {
   // PowerShell tab completion for installed commands
   // (TigerSetup-Design.md §5.15), in declaration order.
   repeated ShellCompletion shell_completions = 27;
+  // Windows services, in declaration order (TigerSetup-Design.md §5.16):
+  // they start in this order and stop in the reverse one.
+  repeated Service services = 28;
 }
 
 // PowerShell tab completion for one command the package puts on PATH. The
@@ -688,6 +691,59 @@ message FirewallRule {
   // protocol.
   string local_ports = 7;
   Predicate when = 8;
+}
+
+// The account a service runs as. None of them has a password: a service
+// under a person's own account is the machine's administrator's to arrange,
+// and TigerSetup keeps such a choice.
+enum ServiceAccount {
+  SERVICE_ACCOUNT_UNSPECIFIED = 0;
+  // NT SERVICE\<name>, the service's own virtual account.
+  SERVICE_ACCOUNT_VIRTUAL = 1;
+  SERVICE_ACCOUNT_LOCAL_SERVICE = 2;
+  SERVICE_ACCOUNT_NETWORK_SERVICE = 3;
+  SERVICE_ACCOUNT_LOCAL_SYSTEM = 4;
+}
+
+enum ServiceStart {
+  SERVICE_START_UNSPECIFIED = 0;
+  SERVICE_START_AUTOMATIC = 1;
+  // Automatic, after the services that are not delayed.
+  SERVICE_START_DELAYED = 2;
+  SERVICE_START_MANUAL = 3;
+  SERVICE_START_DISABLED = 4;
+}
+
+// A Windows service whose program the package installs
+// (TigerSetup-Design.md §5.16). Machine scope only.
+message Service {
+  // The service's name to the Service Control Manager: its identity.
+  string name = 1;
+  string display_name = 2;
+  string description = 3;
+  // Install-relative executable, one of `files`.
+  string program = 4;
+  // Templates, passed as separate arguments.
+  repeated string arguments = 5;
+  ServiceAccount account = 6;
+  ServiceStart start = 7;
+  // Names of services that must run before this one.
+  repeated string depends_on = 8;
+  // How long the system waits for the service at shutdown; 0 means the
+  // system's default.
+  uint32 preshutdown_timeout_seconds = 9;
+  // Restart after the first, the second, ... failure, each after this many
+  // seconds; no restart after the last one. Empty means never.
+  repeated uint32 restart_after_seconds = 10;
+  // The failure count starts again after this long without one.
+  uint32 reset_failures_after_seconds = 11;
+  // Whether an installation that creates the service starts it.
+  bool start_on_install = 12;
+  // How long a start or a stop may go without the service reporting
+  // progress.
+  uint32 start_timeout_seconds = 13;
+  uint32 stop_timeout_seconds = 14;
+  Predicate when = 15;
 }
 
 // Where in a run a custom action executes (TigerSetup-Design.md §5.14).

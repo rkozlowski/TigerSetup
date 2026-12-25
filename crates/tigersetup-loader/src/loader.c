@@ -306,20 +306,26 @@ static HANDLE open_console(void)
  * terminal rather than with redirected output. Does nothing when output is
  * already redirected, and nothing when there is no parent console. A
  * process that already has a console cannot attach to another; the console
- * it has is the right one, and `CONOUT$` opens on it. */
+ * it has is the right one, and `CONOUT$` opens on it. Attaching replaces
+ * every standard handle, so one that was redirected - `Setup.exe verify
+ * --json > file` leaves only standard error to the console - is put back. */
 static void attach_to_parent_console(void)
 {
-    BOOL out_missing = handle_missing(GetStdHandle(STD_OUTPUT_HANDLE));
-    BOOL error_missing = handle_missing(GetStdHandle(STD_ERROR_HANDLE));
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE error = GetStdHandle(STD_ERROR_HANDLE);
+    BOOL out_missing = handle_missing(out);
+    BOOL error_missing = handle_missing(error);
     HANDLE handle;
     if (!out_missing && !error_missing) {
         return;
     }
     AttachConsole(ATTACH_PARENT_PROCESS);
-    if (out_missing && (handle = open_console()) != NULL) {
+    handle = out_missing ? open_console() : out;
+    if (handle != NULL) {
         SetStdHandle(STD_OUTPUT_HANDLE, handle);
     }
-    if (error_missing && (handle = open_console()) != NULL) {
+    handle = error_missing ? open_console() : error;
+    if (handle != NULL) {
         SetStdHandle(STD_ERROR_HANDLE, handle);
     }
 }
