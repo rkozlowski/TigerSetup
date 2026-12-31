@@ -256,6 +256,9 @@ pub struct RunOptions {
     /// option not named here keeps the installation's recorded value, or
     /// the package default on a first install.
     pub options: Options,
+    /// What the client says about the package's services, as `--service`
+    /// takes it: name, setting, value (`resource::service::choices`).
+    pub services: Vec<[String; 3]>,
     /// Acquire and install a missing dependency when online; `false` fails
     /// with `dependency_missing` before any product change.
     pub install_dependencies: bool,
@@ -292,6 +295,7 @@ impl Default for RunOptions {
             fault_signal: None,
             lang: "en-US".into(),
             options: BTreeMap::new(),
+            services: Vec::new(),
             install_dependencies: true,
             quiet: true,
             license_accepted: false,
@@ -934,6 +938,19 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
             let effective =
                 plan::effective_options(package.metadata(), &recorded, &options.options)?;
 
+            // What the command line says about the services is checked while
+            // nothing has been changed, the earlier installer's included.
+            let choices = resource::service::choices(package.metadata(), &options.services)?;
+            let service_root = match &opened {
+                Some(db) => installation::read(db)?.map(|row| PathBuf::from(row.install_root)),
+                None => None,
+            }
+            .unwrap_or_else(|| roots.install_root.clone());
+            let service_store = win::service::Store::from_env();
+            let mut declared_services =
+                resource::service::desired(package.metadata(), &effective, &service_root)?;
+            resource::service::apply_choices(&service_store, &mut declared_services, &choices)?;
+
             // Dependencies are requirements, not owned resources: they are
             // satisfied before the product transaction opens and outside it,
             // so a failure here leaves no product change.
@@ -972,15 +989,9 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
             {
                 open(&mut opened, reporter)?;
                 if let Some(db) = &opened {
-                    let root = match installation::read(db)? {
-                        Some(row) => PathBuf::from(row.install_root),
-                        None => roots.install_root.clone(),
-                    };
-                    let desired =
-                        resource::service::desired(package.metadata(), &effective, &root)?;
                     let services = resource::service::before_legacy(
-                        &win::service::Store::from_env(),
-                        &desired,
+                        &service_store,
+                        &declared_services,
                         location.as_deref(),
                     )?;
                     installation::record_legacy_services(db, &services)?;
@@ -997,6 +1008,14 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
             let Some(db) = opened.take() else {
                 return Err(Error::new("state_unavailable", "no state database"));
             };
+            // An uninstaller may leave its service, which then keeps the
+            // name from this product, or names a program that is gone.
+            for name in resource::service::finish_legacy(
+                &service_store,
+                &installation::legacy_services(&db)?,
+            )? {
+                reporter.event("legacy_service_deleted", name);
+            }
 
             // Install, reinstall and upgrade are one reconciliation of the
             // package and the options in effect against what is owned; only
@@ -1011,6 +1030,8 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
                 Some(row)
                     if row.version == package.version()
                         && options.options.is_empty()
+                        && options.services.is_empty()
+                        && legacy.is_none()
                         && services_wanted(&recovery).is_empty()
                         && (accepted.is_none() || accepted == row.accepted_license_sha256) =>
                 {
@@ -1048,6 +1069,7 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
                         existing.as_ref(),
                         false,
                         &services_wanted(&recovery),
+                        &choices,
                     )?
                 }
             };
@@ -1105,6 +1127,7 @@ pub fn repair(package: &Package, options: &RunOptions, sink: &mut dyn EventSink)
             } else {
                 TxnKind::Upgrade
             };
+            let choices = resource::service::choices(package.metadata(), &options.services)?;
             let mut outcome = reconcile_run(
                 package,
                 options,
@@ -1116,6 +1139,7 @@ pub fn repair(package: &Package, options: &RunOptions, sink: &mut dyn EventSink)
                 Some(&existing),
                 true,
                 &services_wanted(&recovery),
+                &choices,
             )?;
             if outcome.outcome == "installed" {
                 let row = installation::read(&db)?.ok_or_else(|| {
@@ -1155,6 +1179,7 @@ fn reconcile_run(
     existing: Option<&InstallationRow>,
     repair: bool,
     services_wanted: &[String],
+    choices: &resource::service::Choices,
 ) -> Result<Outcome> {
     let install_root = match existing {
         Some(row) => {
@@ -1209,7 +1234,7 @@ fn reconcile_run(
         !package.metadata().shell_completions.is_empty(),
         !owned.profile_blocks.is_empty(),
     );
-    let desired = plan::desired(
+    let mut desired = plan::desired(
         package.metadata(),
         &effective,
         options.scope,
@@ -1219,6 +1244,8 @@ fn reconcile_run(
         &owned,
         &reach,
     )?;
+    let service_store = win::service::Store::from_env();
+    resource::service::apply_choices(&service_store, &mut desired.services, choices)?;
     let shortcut_folders = locations.shortcut_folders()?;
     let firewall = firewall_store(reporter);
     let actions = action::install_plan(package.metadata(), &effective, kind);
@@ -1313,6 +1340,7 @@ fn reconcile_run(
         &effective,
         &install_root,
         payload,
+        choices,
     );
     let mut outcome = match outcome {
         Ok(outcome) => outcome,
@@ -1349,6 +1377,7 @@ fn run_installing_transaction(
     effective: &Options,
     install_root: &Path,
     payload: tigersetup_format::Payload,
+    choices: &resource::service::Choices,
 ) -> Result<Outcome> {
     // Applications holding files this plan replaces or removes are closed
     // before the transaction opens, so a run that cannot free them has
@@ -1388,6 +1417,7 @@ fn run_installing_transaction(
         .map(|row| row.id.clone())
         .unwrap_or_else(report::unique_id);
     let mut executor = Executor::new(db, txn, &roots.state_dir, Some(payload), fault, reporter)
+        .choosing(choices.clone())
         .cancellable(options.cancel.clone())
         .unattended(options.quiet);
     let result = executor

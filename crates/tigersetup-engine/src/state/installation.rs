@@ -536,6 +536,20 @@ pub fn legacy_service(db: &Db, name: &str) -> Result<Option<Before>> {
     state.map(|text| Before::deserialize(&text)).transpose()
 }
 
+/// Every service recorded that way.
+pub fn legacy_services(db: &Db) -> Result<Vec<Before>> {
+    let mut statement = db
+        .conn()
+        .prepare("SELECT state FROM legacy_service ORDER BY name")?;
+    let states = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    states
+        .iter()
+        .map(|text| Before::deserialize(text))
+        .collect()
+}
+
 /// Every owned resource, read together.
 pub fn owned(db: &Db, row: &InstallationRow) -> Result<Owned> {
     Ok(Owned {

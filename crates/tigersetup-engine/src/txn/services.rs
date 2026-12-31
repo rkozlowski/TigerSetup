@@ -18,7 +18,7 @@ use crate::resource::service::{
 use crate::state::installation;
 use crate::state::journal::{self, Applied, OpKind, OpState, OperationRow, Undo};
 use crate::txn::executor::Executor;
-use crate::win::service::{Config, Extras, StartType};
+use crate::win::service::{Config, Extras, Password, StartType, needs_logon_right, same_account};
 use crate::{Error, Result};
 
 /// `value_name` of a hold whose service has to run afterwards although it
@@ -46,6 +46,13 @@ fn previous_config(op: &OperationRow) -> Result<Option<Config>> {
         (Some(true), None) => Err(no_record(op, "service configuration")),
         _ => Ok(None),
     }
+}
+
+fn grants_logon(op: &OperationRow) -> bool {
+    op.restore_data
+        .as_deref()
+        .and_then(|text| Resolved::deserialize(text).ok())
+        .is_some_and(|resolved| resolved.grants_logon)
 }
 
 fn target_of(op: &OperationRow) -> Result<Config> {
@@ -191,7 +198,15 @@ impl Executor<'_, '_> {
                     }
                 }
                 op.restore_kind = Some(VALUE_KIND.to_string());
-                op.restore_data = Some(merge.resolved.serialize());
+                let mut resolved = merge.resolved;
+                let account = &resolved.config.account;
+                let new_account = current
+                    .as_ref()
+                    .is_none_or(|current| !same_account(&current.account, account));
+                resolved.grants_logon = new_account
+                    && needs_logon_right(account)
+                    && !self.services.has_logon_right(account)?;
+                op.restore_data = Some(resolved.serialize());
                 Undo {
                     restore_kind: op.restore_kind.clone(),
                     restore_data: op.restore_data.clone(),
@@ -234,15 +249,32 @@ impl Executor<'_, '_> {
             }
             OpKind::SetService => {
                 let target = target_of(op)?;
+                if grants_logon(op) {
+                    self.services.set_logon_right(&target.account, true)?;
+                    self.reporter
+                        .event("service_logon_right_granted", target.account.clone());
+                }
+                let password = self
+                    .choices
+                    .get(&name.to_ascii_lowercase())
+                    .and_then(|choice| choice.password.clone());
+                // Only the run that was given the password has it, not one
+                // that finishes its work.
+                if password.is_none() && spec.run.as_ref().is_some_and(|run| run.password) {
+                    return Err(Error::new(
+                        "service_password_required",
+                        format!("the new password of service {name} is not at hand"),
+                    ));
+                }
                 let runs = self.held_service(name)?.is_some_and(|(_, runs)| runs);
                 let target = held(&target, runs);
                 if self.services.config(name)?.is_some() {
                     // An action may have started it: a configuration counts
                     // from the next start.
                     self.stop_service(name, &spec)?;
-                    self.services.update(&target, None)?;
+                    self.services.update(&target, password.as_ref())?;
                 } else {
-                    self.create_service(&target)?;
+                    self.create_service(&target, password.as_ref())?;
                     if let Some(before) = self.taken_over(op)? {
                         self.services.restore_extras(name, &before.extras)?;
                     }
@@ -254,12 +286,17 @@ impl Executor<'_, '_> {
                     .service_operation(OpKind::SetService, name)?
                     .ok_or_else(|| no_record(op, "configuration to release"))?;
                 let target = target_of(&set)?;
+                let chosen = spec.run.as_ref().and_then(|run| run.start);
                 let start = match self.held_service(name)? {
+                    // Switched off by this very run.
+                    Some(_) if chosen == Some(StartType::Disabled) => false,
                     Some((_, runs)) => runs,
                     None => {
                         let wanted = match self.taken_over(op)? {
                             Some(before) => before.running,
-                            None => spec.start_on_install,
+                            // Somebody who asks for a service started by
+                            // hand starts it by hand.
+                            None => spec.start_on_install && chosen != Some(StartType::Manual),
                         };
                         set.previous_existed != Some(true)
                             && wanted
@@ -306,12 +343,12 @@ impl Executor<'_, '_> {
         }
     }
 
-    fn create_service(&mut self, config: &Config) -> Result<()> {
+    fn create_service(&mut self, config: &Config, password: Option<&Password>) -> Result<()> {
         if self.services.is_going(&config.name) {
             self.reporter
                 .event("service_waited_for", config.name.clone());
         }
-        self.services.create(config, None)
+        self.services.create(config, password)
     }
 
     fn delete_service(&mut self, name: &str) -> Result<Option<&'static str>> {
@@ -425,17 +462,40 @@ impl Executor<'_, '_> {
                 }
                 self.services.update(&before.config, None)
             }
-            OpKind::SetService => match previous_config(op)? {
-                Some(previous) => self.restore_service(&previous, None).map(|_| ()),
-                None => {
-                    if let Some(config) = self.services.config(name)?
-                        && spec.is_ours(&config)
-                    {
-                        self.delete_service(name)?;
+            OpKind::SetService => {
+                match previous_config(op)? {
+                    Some(previous) => {
+                        self.restore_service(&previous, None)?;
                     }
-                    Ok(())
+                    None => {
+                        if let Some(config) = self.services.config(name)?
+                            && spec.is_ours(&config)
+                        {
+                            self.delete_service(name)?;
+                        }
+                    }
                 }
-            },
+                if grants_logon(op) {
+                    // An account that cannot be reached any more is no
+                    // reason to leave the product between two versions.
+                    let account = target_of(op)?.account;
+                    match self.services.set_logon_right(&account, false) {
+                        Ok(()) => self
+                            .reporter
+                            .event("service_logon_right_taken_back", account),
+                        Err(err) => {
+                            self.reporter
+                                .event("service_logon_right_left", err.to_string());
+                            self.findings.push(Finding {
+                                code: "service_logon_right_left",
+                                path: Some(name.to_string()),
+                                detail: Some(err.message),
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            }
             OpKind::DeleteService => match (previous_config(op), before_of(op)) {
                 (_, Ok(Some(before))) => self
                     .restore_service(&before.config, Some(&before.extras))
@@ -468,11 +528,29 @@ impl Executor<'_, '_> {
     /// password is not something Windows gives out, so a service under a
     /// person's account is theirs to register again.
     fn restore_service(&mut self, config: &Config, extras: Option<&Extras>) -> Result<bool> {
-        if self.services.config(&config.name)?.is_some() {
+        if let Some(current) = self.services.config(&config.name)? {
+            // Somebody changed the account while the run was at work, and
+            // the password of the one before is not to be had: everything
+            // but the account is put back.
+            if config.has_password() && !same_account(&current.account, &config.account) {
+                self.services.update(
+                    &Config {
+                        account: current.account,
+                        ..config.clone()
+                    },
+                    None,
+                )?;
+                self.findings.push(Finding {
+                    code: "service_not_restored",
+                    path: Some(config.name.clone()),
+                    detail: Some(config.account.clone()),
+                });
+                return Ok(true);
+            }
             self.services.update(config, None)?;
             return Ok(true);
         }
-        match self.create_service(config) {
+        match self.create_service(config, None) {
             Ok(()) => {
                 self.note_named("service_recreated", config.name.clone());
                 if let Some(extras) = extras {

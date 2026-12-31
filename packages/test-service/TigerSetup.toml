@@ -30,6 +30,7 @@ preshutdown_timeout_seconds = 30
 # it reports progress.
 start_timeout_seconds = 5
 stop_timeout_seconds = 5
+#replaces
 
 [[services]]
 name = "TigerSetupTestWorker"
@@ -38,3 +39,4 @@ arguments = ["--service", "TigerSetupTestWorker", "--log", "%PROGRAMDATA%\\Tiger
 account = "local-service"
 start = "delayed"
 depends_on = ["TigerSetupTestServer"]
+#legacy

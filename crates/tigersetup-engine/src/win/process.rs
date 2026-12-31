@@ -142,6 +142,48 @@ pub fn quote_argument(argument: &str) -> String {
     out
 }
 
+/// The arguments of a command line's tail, as `CommandLineToArgvW` takes
+/// them apart: the opposite of `join_arguments`.
+pub fn split_arguments(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' if !quoted => out.extend(current.take()),
+            '\\' => {
+                let mut count = 1;
+                while chars.next_if_eq(&'\\').is_some() {
+                    count += 1;
+                }
+                let current = current.get_or_insert_default();
+                if chars.peek() == Some(&'"') {
+                    current.extend(std::iter::repeat_n('\\', count / 2));
+                    if count % 2 == 1 {
+                        chars.next();
+                        current.push('"');
+                    }
+                } else {
+                    current.extend(std::iter::repeat_n('\\', count));
+                }
+            }
+            '"' => {
+                let current = current.get_or_insert_default();
+                // Two in a quoted run are one that is meant.
+                if quoted && chars.next_if_eq(&'"').is_some() {
+                    current.push('"');
+                } else {
+                    quoted = !quoted;
+                }
+            }
+            c => current.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(current);
+    out
+}
+
 /// The arguments joined as one command line.
 pub fn join_arguments(arguments: &[String]) -> String {
     arguments
@@ -930,5 +972,22 @@ mod tests {
     fn elevation_is_a_plain_boolean() {
         // Whatever the test runs as, the call must not fail.
         let _ = is_elevated();
+    }
+
+    #[test]
+    fn arguments_are_taken_apart_as_they_were_joined() {
+        for (text, arguments) in [
+            (
+                r#"--log "C:\a b\c.log" run"#,
+                vec!["--log", r"C:\a b\c.log", "run"],
+            ),
+            (r#""C:\dir\\" x"#, vec![r"C:\dir\", "x"]),
+            (r#"  a\"b  "" "#, vec!["a\"b", ""]),
+            (r"C:\x\y", vec![r"C:\x\y"]),
+        ] {
+            assert_eq!(split_arguments(text), arguments, "{text}");
+            let owned: Vec<String> = arguments.iter().map(|a| a.to_string()).collect();
+            assert_eq!(split_arguments(&join_arguments(&owned)), owned);
+        }
     }
 }

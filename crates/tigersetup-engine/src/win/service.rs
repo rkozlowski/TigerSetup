@@ -201,6 +201,52 @@ impl Password {
     }
 }
 
+impl Password {
+    pub(super) fn as_ptr(&self) -> *const u16 {
+        self.0.as_ptr()
+    }
+
+    /// The password a file holds: its text, without the byte order mark and
+    /// the one line end an editor puts there. Nothing of it is in an error.
+    pub fn from_file(path: &Path) -> Result<Password> {
+        let bad = |why: &str| {
+            Error::new(
+                "service_password_file_invalid",
+                format!("the password file {} {why}", path.display()),
+            )
+        };
+        // A file on another computer would be asked for with this
+        // process's own credentials.
+        if !path.is_absolute() || path.to_string_lossy().starts_with(r"\\") {
+            return Err(bad("must be an absolute path on this computer"));
+        }
+        let size = std::fs::metadata(path)
+            .map_err(|err| bad(&format!("cannot be read: {err}")))?
+            .len();
+        if size > 4096 {
+            return Err(bad("is too long to hold a password"));
+        }
+        let mut bytes =
+            std::fs::read(path).map_err(|err| bad(&format!("cannot be read: {err}")))?;
+        let password = Password::from_bytes(&bytes).map_err(bad);
+        wipe(&mut bytes);
+        password
+    }
+
+    fn from_bytes(bytes: &[u8]) -> std::result::Result<Password, &'static str> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "is not UTF-8 text")?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let text = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
+        if text.is_empty() || text.contains(['\0', '\r', '\n']) {
+            return Err("must hold the password alone, on one line");
+        }
+        Ok(Password::new(text))
+    }
+}
+
 impl std::fmt::Debug for Password {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Password")
@@ -209,11 +255,15 @@ impl std::fmt::Debug for Password {
 
 impl Drop for Password {
     fn drop(&mut self) {
-        for unit in &mut self.0 {
-            // SAFETY: a valid, exclusive reference; volatile so that the
-            // write is not optimized away.
-            unsafe { ptr::write_volatile(unit, 0) };
-        }
+        wipe(&mut self.0);
+    }
+}
+
+fn wipe<T: Copy + Default>(units: &mut [T]) {
+    for unit in units {
+        // SAFETY: a valid, exclusive reference; volatile so that the write
+        // is not optimized away.
+        unsafe { ptr::write_volatile(unit, T::default()) };
     }
 }
 
@@ -244,10 +294,33 @@ pub fn needs_password(account: &str) -> bool {
     !(is_builtin(account) || has_prefix(account, r"NT SERVICE\") || account.ends_with('$'))
 }
 
+/// Whether an account has to be allowed to log on as a service: Windows
+/// lets its own accounts and the services' virtual ones do it anyway.
+pub fn needs_logon_right(account: &str) -> bool {
+    !(is_builtin(account) || has_prefix(account, r"NT SERVICE\"))
+}
+
+fn require_password(config: &Config, password: Option<&Password>) -> Result<()> {
+    if config.has_password() && password.is_none() {
+        return Err(Error::new(
+            "service_password_required",
+            format!(
+                "service {} is to log on as {}, whose password this run was not given",
+                config.name, config.account
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether two names are one account, as far as the names tell.
 pub fn same_account(a: &str, b: &str) -> bool {
     let plain = |text: &str| {
-        let text = text.replace(' ', "").to_ascii_lowercase();
+        let mut text = text.to_ascii_lowercase();
+        // Windows itself writes these with a space and without one.
+        if is_builtin(&text) {
+            text = text.replace(' ', "");
+        }
         let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
         match text.split_once('\\') {
             Some((domain, name))
@@ -408,6 +481,39 @@ impl Store {
         }
     }
 
+    /// Whether the account is allowed to log on as a service.
+    pub fn has_logon_right(&self, account: &str) -> Result<bool> {
+        match self {
+            Store::Manager => super::logon::has_right(account),
+            Store::File(path) => Ok(fake::read(path)?
+                .logon_rights
+                .iter()
+                .any(|a| same_account(a, account))),
+        }
+    }
+
+    pub fn set_logon_right(&self, account: &str, granted: bool) -> Result<()> {
+        match self {
+            Store::Manager if granted => super::logon::grant_right(account),
+            Store::Manager => super::logon::revoke_right(account),
+            Store::File(path) => fake::change(path, |machine| {
+                machine.logon_rights.retain(|a| !same_account(a, account));
+                if granted {
+                    machine.logon_rights.push(account.to_string());
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    /// Refuses a password Windows does not take for the account.
+    pub fn check_password(&self, account: &str, password: &Password) -> Result<()> {
+        match self {
+            Store::Manager => super::logon::check_password(account, password),
+            Store::File(path) => fake::check_password(&fake::read(path)?, account, password),
+        }
+    }
+
     /// Whether a service another depends on is not there. A name that
     /// starts with `+` is a load-order group, and one Windows will not tell
     /// about is taken to exist.
@@ -462,6 +568,7 @@ impl Store {
     /// Registers a service. A name that is still marked for deletion is
     /// waited for; a failure after the registration takes it back.
     pub fn create(&self, config: &Config, password: Option<&Password>) -> Result<()> {
+        require_password(config, password)?;
         match self {
             Store::Manager => {
                 let service = create(config, password)?;
@@ -477,7 +584,6 @@ impl Store {
                 if machine.find(&config.name).is_some() {
                     return Err(failed("service_error", &config.name, "already exists"));
                 }
-                fake::check_password(config, password)?;
                 machine.history.push(format!("create {}", config.name));
                 machine.services.push(fake::Service {
                     config: config.clone(),
@@ -500,6 +606,9 @@ impl Store {
         if current == *target && password.is_none() {
             return Ok(());
         }
+        if !same_account(&current.account, &target.account) {
+            require_password(target, password)?;
+        }
         match self {
             Store::Manager => {
                 let access = SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG | SERVICE_START;
@@ -512,9 +621,6 @@ impl Store {
             }
             Store::File(path) => fake::change(path, |machine| {
                 if let Some(service) = machine.find_mut(&target.name) {
-                    if !same_account(&service.config.account, &target.account) {
-                        fake::check_password(target, password)?;
-                    }
                     service.config = target.clone();
                 }
                 machine.history.push(format!(
@@ -1203,7 +1309,7 @@ impl Handle {
         );
         // A password is written only together with its account.
         let account_differs =
-            password.is_some() || !current.account.eq_ignore_ascii_case(&target.account);
+            password.is_some() || !same_account(&current.account, &target.account);
         let account = changed(account_differs, &target.account);
         // An account that has no password of its own is given an empty one,
         // which a virtual or managed account does not take.
@@ -1444,6 +1550,12 @@ mod fake {
         /// broken version of it would.
         #[serde(default)]
         pub start_fails_for: Option<String>,
+        /// The accounts that may log on as a service, and the passwords of
+        /// those that have one.
+        #[serde(default)]
+        pub logon_rights: Vec<String>,
+        #[serde(default)]
+        pub passwords: std::collections::BTreeMap<String, String>,
         /// What was done, in order.
         #[serde(default)]
         pub history: Vec<String>,
@@ -1461,16 +1573,15 @@ mod fake {
         *extras == Extras::default()
     }
 
-    /// The stand-in takes any account, and one with a password only with it.
-    pub fn check_password(config: &Config, password: Option<&Password>) -> Result<()> {
-        if config.has_password() && password.is_none() {
-            return Err(failed(
-                "service_error",
-                &config.name,
-                "needs the password of its account",
-            ));
+    /// Refuses the password a test gave the account another one of.
+    pub fn check_password(machine: &Machine, account: &str, password: &Password) -> Result<()> {
+        match machine.passwords.get(account) {
+            Some(expected) if wide(expected) != password.0 => Err(Error::new(
+                "service_account_refused",
+                format!("the account {account} has another password"),
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     impl Machine {
@@ -1627,6 +1738,28 @@ mod tests {
             r".\operator",
             &format!(r"{computer}\Operator")
         ));
+        assert_eq!(format!("{:?}", Password::new("secret")), "Password");
+    }
+
+    #[test]
+    fn a_password_file_holds_one_line_and_its_errors_none_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.txt");
+        for (content, password) in [
+            (&b"pass word\r\n"[..], "pass word"),
+            (b"\xEF\xBB\xBFpass\n", "pass"),
+            (b" pass ", " pass "),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(Password::from_file(&path).unwrap().0, wide(password));
+        }
+        for content in [&b""[..], b"\n", b"secret\nsecond\n", b"secret\xFF"] {
+            std::fs::write(&path, content).unwrap();
+            let err = Password::from_file(&path).unwrap_err();
+            assert_eq!(err.code, "service_password_file_invalid");
+            assert!(!err.message.contains("secret"), "{err}");
+        }
+        assert!(Password::from_file(Path::new("p.txt")).is_err());
         assert_eq!(format!("{:?}", Password::new("secret")), "Password");
     }
 

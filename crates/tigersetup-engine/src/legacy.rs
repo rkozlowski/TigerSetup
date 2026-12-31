@@ -38,7 +38,7 @@ use tigersetup_format::metadata::Legacy;
 
 use crate::report::{LegacyInfo, Reporter};
 use crate::scope::Locations;
-use crate::win::process::{self, TreeState};
+use crate::win::process::{self, TreeState, split_arguments};
 use crate::win::registry::{self as winreg, KeyPath, Roots};
 use crate::{Error, Result};
 
@@ -133,28 +133,6 @@ fn split_command(text: &str) -> (String, Vec<String>) {
         Some((program, rest)) => (program.to_string(), split_arguments(rest)),
         None => (text.to_string(), Vec::new()),
     }
-}
-
-/// Splits an argument tail on whitespace, keeping quoted runs together.
-fn split_arguments(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    for c in text.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out
 }
 
 /// Whether the legacy installation is on this machine: where it is, as far

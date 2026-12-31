@@ -119,8 +119,9 @@ the computer, for that product only:
   start and recovery settings, the name of the account it runs under, and,
   where the service is removed or taken over from another installer, its
   access rules and environment variables. An
-  account somebody chose for it on the computer is kept, and TigerSetup never
-  reads or records an account's password.
+  account somebody chose for it on the computer is kept. TigerSetup never
+  records an account's password; it reads one only from a file an
+  administrator names on the command line, to hand it to Windows.
 
 TigerSetup records only what it needs to upgrade, repair, verify and remove
 the installation. It reads nothing else of yours — no other documents, no

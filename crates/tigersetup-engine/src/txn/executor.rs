@@ -126,6 +126,8 @@ pub struct Executor<'a, 'r> {
     pub(crate) firewall: Store,
     /// Where the transaction's services are.
     pub(crate) services: service::Store,
+    /// What this run's command line says about them: the passwords.
+    pub(crate) choices: crate::resource::service::Choices,
     /// A client's cancellation flag, read at every operation boundary of the
     /// forward walk. A rollback and a recovery never read it: both must
     /// converge on a complete state.
@@ -377,6 +379,7 @@ impl<'a, 'r> Executor<'a, 'r> {
             associations_changed: false,
             firewall: Store::from_env(),
             services: service::Store::from_env(),
+            choices: Default::default(),
             cancel: None,
             quiet: true,
             actions: Vec::new(),
@@ -390,6 +393,12 @@ impl<'a, 'r> Executor<'a, 'r> {
     /// Tells the actions whether the run is unattended.
     pub fn unattended(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    /// Gives the services what the command line says about them.
+    pub fn choosing(mut self, choices: crate::resource::service::Choices) -> Self {
+        self.choices = choices;
         self
     }
 

@@ -944,6 +944,12 @@ again takes it from there, and its commit removes the record; a run that
 fails in between leaves it for the next one, which replaces it if the service
 is there again.
 
+An old uninstaller that forgets its service leaves a registration that would
+keep the name from the new one, or name a program that is gone. TigerSetup
+deletes it (`legacy_service_deleted`) when it is still exactly the one
+recorded, is stopped, and its program no longer exists; anything else is left
+alone.
+
 TigerSetup **prefers a new registration identity** derived from the package
 id. A package may explicitly preserve its legacy registration key name
 (`[registration] key_name`) when an external consumer requires it; TigerMarkView
@@ -1346,7 +1352,7 @@ A service may depend on others by name; one of the package's own must be
 declared earlier and under the same `when`, because services start in
 declaration order and stop in the reverse. The accounts are the four that need no password — the service's own
 virtual account, `local-service`, `network-service`, `local-system` — so no
-credential is ever in a manifest or a log. The service SID is always enabled,
+credential is ever in a manifest. The service SID is always enabled,
 so `NT SERVICE\<name>` can be given access whatever the account.
 
 **Whose a setting is.** Every run compares three things: what the package
@@ -1372,6 +1378,56 @@ is never written and never counted as a choice.
 There is no such word for the account, the start type or the recovery: a
 package that starts a service an administrator disabled, in an unattended
 upgrade, is what this section exists to prevent.
+
+**An administrator may choose with the run** instead of afterwards, at an
+installation, an upgrade or a repair, unattended or not:
+
+```text
+--service <name> account       virtual | local-service | network-service | local-system | DOMAIN\user | .\user | DOMAIN\managed$
+--service <name> password-file <absolute path>
+--service <name> start         automatic | delayed | manual | disabled
+--service <name> <setting>     default          (also: all default)
+```
+
+What is chosen this way is the administrator's from then on and need not be
+said again; `default` gives a setting back to the package. It is checked
+before anything is changed, an earlier installer's uninstaller included:
+`service_unknown`, `service_setting_unknown`, `service_value_invalid`. A new
+service whose start type is chosen `manual` is not started, and one that is
+chosen `disabled` stays stopped once the run has stopped it. There is no
+wizard page: an account for a server is a deployment's decision, and the
+Services console remains the place to make it by hand.
+
+**An account with a password.** The password is read from a file on this
+computer — never from the command line, which other processes can read and
+WinGet and Windows log — and given to Windows, which keeps it. It is not in
+the state database, the journal or the log, and neither is anything of the
+file in an error. Windows is asked whether the account and the password belong
+together before anything is changed; a wrong password, and an account nobody
+can be asked about, stop the run (`service_account_refused`), because a wrong
+password could not be taken back. The unelevated process never opens the
+file, which may be readable by administrators alone.
+
+- The account is given the right to log on as a service, which Windows' own
+  tools grant and the Service Control Manager's interface does not. A
+  rollback takes back a right this run gave; an uninstall leaves it, because
+  by then something else may rely on it. A group policy that sets the right
+  overrides this, and the service then fails to start after the policy is
+  next applied. A right that cannot be taken back, because the account is not
+  reachable any more, is reported (`service_logon_right_left`) and does not
+  stop the rollback.
+- A managed account (`DOMAIN\name$`) has no password to give; the computer
+  must already be allowed to use it.
+- A run may give the account a service already has a new password. It does
+  not replace an account that has a password by another one
+  (`service_account_not_reversible`): the rollback would need the old
+  password, which Windows does not give out. The Services console can.
+- A run that is interrupted and finished by a later one does not have the
+  password any more. If the service had not been given it yet, the run is
+  rolled back.
+- An uninstall that fails after such a service was deleted cannot register it
+  again and says so (`service_not_restored`); the deletion is the uninstall's
+  last operation for that reason.
 
 The configuration is changed in place, never by deleting the service and
 creating it again. Its password, access rules, required privileges,
@@ -1524,9 +1580,11 @@ specifications and the release gate all encode:
 Product-Setup.exe                                   the root operation, interactive
 Product-Setup.exe install   [--quiet] [--scope user|machine] [--install-root <path>]
                             [--option <name> <on|off>]... [--no-dependency-install]
+                            [--service <name> <setting> <value>]...
                             [--lang <tag>] [--log <path>] [--json]
 Product-Setup.exe uninstall [--quiet] [--scope user|machine] [--lang <tag>] [--log <path>] [--json]
-Product-Setup.exe repair    [--quiet] [--scope user|machine] [--lang <tag>] [--log <path>] [--json]
+Product-Setup.exe repair    [--quiet] [--scope user|machine] [--service <name> <setting> <value>]...
+                            [--lang <tag>] [--log <path>] [--json]
 Product-Setup.exe verify    [--scope user|machine] [--json]
 Product-Setup.exe inspect   [--scope user|machine] [--json]
 Product-Setup.exe install --quiet --fault <point>[@<sequence>]:<action>[:<seconds>]   (fault injection, every build)
@@ -1548,7 +1606,8 @@ for the uninstaller copy in the state directory (§5.8) — so a double-click
 and a package manager both do the expected thing. `--option` sets a declared
 installer option such as the PATH entry or the desktop shortcut; an option
 not named keeps the value the installation recorded, or the declared default
-on a first install. `--scope` names the installation to act on; omitted, the
+on a first install. `--service` makes an administrator's choice for a service
+of the package (§5.16). `--scope` names the installation to act on; omitted, the
 run follows the installation the machine holds (§5.13). Exit codes, aligned
 with WinGet's return-code types; machine-readable output carries the same
 identifiers as `code` strings:

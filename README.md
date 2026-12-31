@@ -850,6 +850,19 @@ stop_timeout_seconds = 300                    # default: the same for a stop
   its defaults are not mistaken for somebody's choice:
   `replaces = { name = "MyAppSvc", account = "local-system" }` (also `start`
   and `arguments`; every part is optional).
+- **An administrator can choose with the installation**, and the choice stays:
+
+  ```text
+  Setup.exe install --quiet --service MyAppServer account CONTOSO\svc-myapp --service MyAppServer password-file C:\secure\p.txt
+  Setup.exe install --quiet --service MyAppServer start manual
+  Setup.exe repair --quiet --service MyAppServer recovery default        # back to what the package declares
+  ```
+
+  The account can be a user, a managed account (`CONTOSO\myapp$`, no
+  password), or one of the names `account` takes above. The password is only
+  ever read from a file, checked before anything changes, and handed to
+  Windows; the account gets the right to log on as a service. Delete the file
+  afterwards.
 - **Uninstall** stops and removes the service. Its data is yours to keep or
   remove.
 - A service that takes long to start or stop should report progress
@@ -1040,9 +1053,11 @@ reports both, and `verify` checks the engine block against the recorded hash.
 Setup.exe                                   the root operation: install, interactive
 Setup.exe install   [--quiet] [--scope user|machine] [--install-root <path>]
                     [--option <name> <value>]... [--no-dependency-install]
+                    [--service <name> <setting> <value>]...
                     [--lang <tag>] [--log <path>] [--json]
 Setup.exe uninstall [--quiet] [--scope user|machine] [--lang <tag>] [--log <path>] [--json]
-Setup.exe repair    [--quiet] [--scope user|machine] [--lang <tag>] [--log <path>] [--json]
+Setup.exe repair    [--quiet] [--scope user|machine] [--service <name> <setting> <value>]...
+                    [--lang <tag>] [--log <path>] [--json]
 Setup.exe verify    [--scope user|machine] [--json]
 Setup.exe inspect   [--scope user|machine] [--json]
 Setup.exe notices                           the third-party notices it carries

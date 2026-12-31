@@ -1402,7 +1402,9 @@ fn reconcile_services(input: &Reconcile<'_>, services_at: usize, plan: &mut Plan
                     _ => return Err(Spec::name_in_use(&current)),
                 };
                 let merge = service::merged(spec, last, Some(&current), &gone);
-                undisturbed &= merge.resolved.config == current;
+                service::check_account(spec, &current, &merge.resolved.config)?;
+                undisturbed &= merge.resolved.config == current
+                    && !spec.run.as_ref().is_some_and(|run| run.password);
                 kept.push(PlannedOperation {
                     restore_data: Some(merge.resolved.serialize()),
                     ..PlannedOperation::service(OpKind::KeepService, spec)

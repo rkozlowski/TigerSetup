@@ -207,7 +207,8 @@ they write only under `target\`:
   changed — also when a version in between declared the same value — taking a
   service over from a script and from an installer whose uninstaller deletes
   it, a stranger's service and running dependents
-  refused before anything changes, the old uninstaller included, a start that fails; and an upgrade and an
+  refused before anything changes, the old uninstaller included, the choices
+  of the command line with a password that must be in no file afterwards, a start that fails; and an upgrade and an
   uninstall interrupted at every operation and settled in both directions,
   each ending with the service as one version has it and running if it ran.
   The real Service Control Manager is the lab's service rows (§5.3).
@@ -738,7 +739,11 @@ longer to start and stop than its timeouts and reports progress; an upgrade
 whose service crashes as it starts, rolled back without a failure action
 starting it again; an administrator's start type kept; a rerun that leaves
 the service's process alone; an uninstall while another program holds the
-service open; a script's service taken over; and the power lost with the
+service open; a script's service taken over; an account with a password,
+chosen on the command line, and an administrator's recovery, dependency,
+description and access rules kept by an upgrade that says nothing; the
+installations real NSIS and Inno Setup installers made, migrated with their
+service; and the power lost with the
 services held and with them released, recovered in each direction, with what
 Windows did at boot on record. They are release acceptance for a change that
 can reach them.

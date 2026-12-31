@@ -6,6 +6,7 @@
 //! Setup.exe                                  the root operation, interactive
 //! Setup.exe install   [--quiet] [--scope user|machine] [--install-root <path>]
 //!                     [--option <name> <value>]... [--no-dependency-install]
+//!                     [--service <name> <setting> <value>]...
 //!                     [--lang <tag>] [--log <path>] [--json] [--fault <spec>]...
 //! Setup.exe uninstall [--quiet] [--scope user|machine] [--lang <tag>] [--log <path>] [--json]
 //! Setup.exe repair    [--quiet] [--scope user|machine] [--lang <tag>] [--log <path>] [--json]
@@ -131,6 +132,13 @@ struct MutatingArgs {
     /// on|off for a boolean option or one of its values for a choice. May repeat.
     #[arg(long, value_names = ["name", "value"], num_args = 2)]
     option: Vec<String>,
+    /// Choose for a Windows service of the package: --service <name> <setting> <value>,
+    /// where the setting is account (virtual|local-service|network-service|local-system|
+    /// DOMAIN\user), password-file (an absolute path) or start (automatic|delayed|manual|
+    /// disabled). The value default gives a setting back to the package; all default gives
+    /// every setting back. May repeat.
+    #[arg(long, value_names = ["name", "setting", "value"], num_args = 3)]
+    service: Vec<String>,
     /// Fail with dependency_missing instead of acquiring a missing dependency.
     #[arg(long)]
     no_dependency_install: bool,
@@ -580,6 +588,15 @@ fn run() -> i32 {
         options.insert(name.to_ascii_lowercase(), value);
     }
 
+    let services = mutating.service.as_chunks::<3>().0.to_vec();
+    // The words alone: a password file may be one that only the elevated run
+    // can read.
+    if let Err(err) =
+        tigersetup_engine::resource::service::check_choices(package.metadata(), &services)
+    {
+        return invalid(json, err.code, &err.message);
+    }
+
     let mut faults = Vec::with_capacity(mutating.fault.len());
     for spec in &mutating.fault {
         match FaultSpec::parse(spec) {
@@ -596,6 +613,7 @@ fn run() -> i32 {
         fault_signal: mutating.fault_signal.clone(),
         lang,
         options,
+        services,
         install_dependencies: !mutating.no_dependency_install,
         quiet: mutating.quiet,
         // Only the wizard's licence page can say a person accepted the

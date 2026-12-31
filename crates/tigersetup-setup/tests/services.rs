@@ -345,6 +345,316 @@ fn a_choice_a_version_happened_to_share_is_still_a_choice() {
     }
 }
 
+/// An administrator chooses at installation and later, by the command line
+/// alone; the password reaches Windows and nothing else.
+#[test]
+fn an_administrator_chooses_an_account_and_a_start_type_on_the_command_line() {
+    const SECRET: &str = "Zażółć-9f3!x y";
+    let releases = releases();
+    let dir = scratch("choices");
+    let file = dir.join("password.txt");
+    fs::write(&file, format!("\u{feff}{SECRET}\r\n")).unwrap();
+    let wrong = dir.join("wrong.txt");
+    fs::write(&wrong, "not it").unwrap();
+    let file = file.display().to_string();
+    let wrong = wrong.display().to_string();
+    let mut machine = machine("services-command-line");
+    change(&machine, |store| {
+        store["services"] = json!([]);
+        store["passwords"] = json!({ "CONTOSO\\sql": SECRET, "CONTOSO\\new": SECRET });
+    });
+    let account = ["--service", SERVER, "account", "CONTOSO\\sql"];
+
+    // Refused before anything exists.
+    for (args, code) in [
+        (
+            vec!["--service", "Nobody", "start", "manual"],
+            "service_unknown",
+        ),
+        (
+            vec!["--service", SERVER, "colour", "red"],
+            "service_setting_unknown",
+        ),
+        (
+            vec!["--service", SERVER, "start", "soon"],
+            "service_value_invalid",
+        ),
+        (
+            vec!["--service", SERVER, "account", "sql"],
+            "service_value_invalid",
+        ),
+        (account.to_vec(), "service_password_required"),
+        (
+            vec!["--service", SERVER, "password-file", &file],
+            "service_value_invalid",
+        ),
+        (
+            vec![
+                "--service",
+                SERVER,
+                "password-file",
+                "\\\\host\\share\\p.txt",
+            ],
+            "service_password_file_invalid",
+        ),
+        (
+            [
+                &account[..],
+                &["--service", SERVER, "password-file", &wrong],
+            ]
+            .concat(),
+            "service_account_refused",
+        ),
+    ] {
+        let run = machine.run(&releases.a, &[INSTALL, &args].concat());
+        assert_eq!(run.json()["code"], code, "{args:?} {}", run.stdout);
+        assert!(services(&machine).is_empty(), "{args:?}");
+        assert!(!machine.install_root().exists(), "{args:?}");
+    }
+
+    // Chosen at installation; a run that fails takes the right back.
+    let chosen = [
+        INSTALL,
+        &account,
+        &["--service", SERVER, "password-file", &file],
+        &["--service", WORKER, "start", "disabled"],
+    ]
+    .concat();
+    let failed = machine.run(
+        &releases.a,
+        &[&chosen[..], &["--fault", "before_commit:fail"]].concat(),
+    );
+    assert_eq!(failed.json()["outcome"], "rolled_back", "{}", failed.stdout);
+    assert!(services(&machine).is_empty());
+    assert_eq!(store(&machine)["logon_rights"], json!([]));
+    run_ok(&mut machine, &releases.a, &chosen);
+    assert_eq!(
+        service(&machine, SERVER)["config"]["account"],
+        "CONTOSO\\sql"
+    );
+    assert_eq!(service(&machine, SERVER)["state"], "running");
+    assert_eq!(service(&machine, WORKER)["config"]["start"], "disabled");
+    assert_eq!(service(&machine, WORKER)["state"], "stopped");
+    assert_eq!(store(&machine)["logon_rights"], json!(["CONTOSO\\sql"]));
+
+    // An upgrade that says nothing, as a package manager's does.
+    run_ok(&mut machine, &releases.b, INSTALL);
+    assert_eq!(
+        service(&machine, SERVER)["config"]["account"],
+        "CONTOSO\\sql"
+    );
+    assert_eq!(service(&machine, WORKER)["config"]["start"], "disabled");
+
+    // Nobody can give the password of the old account back to a service, so
+    // a run does not take it away; a new password of the same one is fine.
+    for args in [
+        ["--service", SERVER, "account", "default"],
+        ["--service", SERVER, "account", "local-service"],
+    ] {
+        let run = machine.run(&releases.b, &[INSTALL, &args].concat());
+        assert_eq!(
+            run.json()["code"],
+            "service_account_not_reversible",
+            "{}",
+            run.stdout
+        );
+        assert_eq!(service(&machine, SERVER)["state"], "running");
+    }
+    change(&machine, |_| {});
+    run_ok(
+        &mut machine,
+        &releases.b,
+        &[INSTALL, &["--service", SERVER, "password-file", &file]].concat(),
+    );
+    assert!(!history(&machine).is_empty(), "the password was written");
+    assert_eq!(service(&machine, SERVER)["state"], "running");
+
+    // The same version, and a setting given back.
+    let outcome = run_ok(
+        &mut machine,
+        &releases.b,
+        &["repair", "--quiet", "--service", WORKER, "start", "default"],
+    );
+    assert_eq!(service(&machine, WORKER)["config"]["start"], "automatic");
+    assert_eq!(codes(&outcome), ["service_setting_reset"], "{outcome}");
+    let inspected = machine.run(&releases.b, &["inspect"]).json();
+    assert_eq!(
+        inspected["owned"]["services"][0]["administrator_settings"],
+        json!(["account"])
+    );
+    assert_eq!(
+        inspected["owned"]["services"][1]["administrator_settings"],
+        json!([])
+    );
+
+    // Not in the state database, the logs or anything else the run wrote.
+    let mut folders = vec![machine.state_dir()];
+    let needles = [
+        SECRET.as_bytes().to_vec(),
+        SECRET.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+    ];
+    let mut read = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap();
+            read += 1;
+            for needle in &needles {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == &needle[..]),
+                    "{} holds the password",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(read > 1);
+}
+
+/// With its password at hand, a service of an account that has one can be
+/// carried over from another installer.
+#[test]
+fn an_account_with_a_password_is_carried_over_when_the_password_is_given() {
+    let mut machine = machine("services-legacy-password");
+    let dir = scratch("legacy-password");
+    seed_legacy(&machine, &dir, |service| {
+        service["config"]["account"] = json!("CONTOSO\\sql")
+    });
+    let file = dir.join("password.txt");
+    fs::write(&file, "secret").unwrap();
+    let file = file.display().to_string();
+    let args = [
+        INSTALL,
+        &["--service", SERVER, "account", "CONTOSO\\sql"],
+        &["--service", SERVER, "password-file", &file],
+    ]
+    .concat();
+    run_ok(&mut machine, migrating(), &args);
+    let server = service(&machine, SERVER);
+    assert_eq!(server["config"]["account"], "CONTOSO\\sql");
+    assert_eq!(server["config"]["start"], "manual");
+    assert_eq!(server["state"], "running");
+}
+
+/// An account with a password is never taken from a service, wherever its
+/// program goes, and a run that is finished without the password it was
+/// given is undone.
+#[test]
+fn an_accounts_password_that_nobody_can_give_stops_the_run_or_undoes_it() {
+    let releases = releases();
+    let dir = scratch("password-gone");
+    let moved = build_package(
+        &dir.join("moved"),
+        &manifest("2.0.0", "").replacen("bin/server.exe", "bin/new/server.exe", 1),
+        &[
+            ("bin/new/server.exe", b"server two"),
+            ("bin/worker.exe", b"worker"),
+        ],
+    );
+    let mut machine = machine("services-password-gone");
+    run_ok(&mut machine, &releases.a, INSTALL);
+    change(&machine, |store| {
+        let services = store["services"].as_array_mut().unwrap();
+        let server = services
+            .iter_mut()
+            .find(|s| s["config"]["name"] == SERVER)
+            .unwrap();
+        server["config"]["account"] = json!("CONTOSO\\sql");
+    });
+    let before = services(&machine);
+    let run = machine.run(
+        &moved,
+        &[INSTALL, &["--service", SERVER, "account", "local-system"]].concat(),
+    );
+    assert_eq!(
+        run.json()["code"],
+        "service_account_not_reversible",
+        "{}",
+        run.stdout
+    );
+    assert_eq!(services(&machine), before);
+
+    let file = dir.join("password.txt");
+    fs::write(&file, "new secret").unwrap();
+    let file = file.display().to_string();
+    let run = machine.run(
+        &moved,
+        &[
+            INSTALL,
+            &["--service", SERVER, "password-file", &file],
+            &["--fault", "after_applied@1:crash"],
+        ]
+        .concat(),
+    );
+    assert!(run.log_has("[fault_injected]"), "{}", run.log_text());
+    let outcome = run_ok(&mut machine, &moved, INSTALL);
+    assert_eq!(outcome["recovery"]["operations_reapplied"], 0, "{outcome}");
+    let server = service(&machine, SERVER);
+    assert_eq!(server["config"]["account"], "CONTOSO\\sql");
+    assert_eq!(server["state"], "running");
+
+    // Switched off by the run: not started once more first.
+    change(&machine, |_| {});
+    run_ok(
+        &mut machine,
+        &moved,
+        &[INSTALL, &["--service", WORKER, "start", "disabled"]].concat(),
+    );
+    assert_eq!(service(&machine, WORKER)["state"], "stopped");
+    assert!(!history(&machine).contains(&format!("start {WORKER}")));
+}
+
+/// An uninstaller that forgets its service leaves one that would keep its
+/// name for good.
+#[test]
+fn a_service_the_old_uninstaller_left_is_deleted_and_continued() {
+    use tigersetup_engine::win::registry::{self, Data, KeyPath};
+    for name in ["OldServer", SERVER] {
+        let mut machine = machine("services-legacy-left");
+        let dir = scratch("legacy-left");
+        seed_legacy(&machine, &dir, |service| {
+            service["config"]["name"] = json!(name);
+        });
+        let key = KeyPath::parse(LEGACY_KEY).unwrap();
+        let left = fs::read_to_string(&machine.service_store)
+            .unwrap()
+            .replace("\"running\"", "\"stopped\"");
+        fs::write(dir.join("empty.json"), left).unwrap();
+        let Data::String(command) =
+            registry::read_value(&machine.roots(), &key, "QuietUninstallString")
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("no command");
+        };
+        let command = format!(
+            "{command} & rmdir /s /q \"{}\"",
+            dir.join("Old Server").display()
+        );
+        registry::write_value(
+            &machine.roots(),
+            &key,
+            "QuietUninstallString",
+            &Data::String(command),
+        )
+        .unwrap();
+        let run = machine.run(migrating(), INSTALL);
+        assert!(run.success, "{name}: {}\n{}", run.stdout, run.log_text());
+        assert!(run.log_has("[legacy_service_deleted]"), "{name}");
+        assert!(
+            !store(&machine).to_string().contains("Old Server"),
+            "{name}"
+        );
+        let server = service(&machine, SERVER);
+        assert_eq!(server["config"]["start"], "manual", "{name}");
+        assert_eq!(server["state"], "running", "{name}");
+    }
+}
+
 const LEGACY_KEY: &str = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OldServer";
 
 /// An installation another installer made: its service, elsewhere and under

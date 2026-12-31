@@ -10,6 +10,7 @@ pub mod file_version;
 pub mod firewall;
 pub mod fs;
 pub mod interactive;
+pub mod logon;
 pub mod process;
 pub mod registry;
 pub mod service;

@@ -18,6 +18,16 @@
                          that waits for it to be gone
       adopt              a service a script registered is taken over with its
                          account and arguments, and removed
+      administrator      an account with a password chosen on the command line:
+                         a wrong password refused, a failed run that takes the
+                         right to log on as a service back, and an upgrade
+                         that says nothing keeping the account and everything
+                         an administrator changed since
+      migrate-nsis       the installation a real NSIS installer made, whose
+                         service has another name, arguments somebody added
+                         and an environment
+      migrate-inno       the same for Inno Setup, the service stopped, manual
+                         and with somebody's recovery
       poweroff-held      the power goes with both services held: Windows does
                          not start them at boot, and the same installer
                          finishes the upgrade
@@ -48,7 +58,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'TigerSetupLab.psm1') -Force
 
-$AllRows = @('cycle', 'adopt', 'poweroff-held', 'poweroff-released')
+$AllRows = @('cycle', 'adopt', 'administrator', 'migrate-nsis', 'migrate-inno', 'poweroff-held', 'poweroff-released')
 $Rows = @($Rows | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if ($Rows -contains 'all') { $Rows = $AllRows }
 $unknown = @($Rows | Where-Object { $AllRows -notcontains $_ })
@@ -61,11 +71,15 @@ $stage = 'C:\TigerSetupLab'
 $recoveryStage = 'C:\TigerWinLab\recovery'
 $installers = @{}
 $guest = @{}
-foreach ($version in @('0.9.0', '1.0.0', '1.1.0', '1.2.0')) {
+foreach ($version in @('0.9.0', '1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0')) {
     $installers[$version] = (Resolve-Path -LiteralPath (Join-Path $InstallerDirectory "TigerSetupTestService-$version-Setup.exe")).Path
     $guest[$version] = Join-Path $stage (Split-Path -Leaf $installers[$version])
     Assert-TigerSetupEngineIsCurrent -BuilderPath $BuilderPath -InstallerPath $installers[$version] `
         -Facts (Get-TigerSetupPackageFacts -BuilderPath $BuilderPath -InstallerPath $installers[$version])
+}
+foreach ($old in @('nsis', 'inno')) {
+    $installers[$old] = (Resolve-Path -LiteralPath (Join-Path $InstallerDirectory "TigerSetupOldService-$old.exe")).Path
+    $guest[$old] = Join-Path $stage (Split-Path -Leaf $installers[$old])
 }
 $probe = Join-Path $PSScriptRoot 'guest\Invoke-ServiceProbe.ps1'
 $guestProbe = Join-Path $stage 'Invoke-ServiceProbe.ps1'
@@ -170,8 +184,8 @@ function Invoke-CycleRow {
         (New-Probe 'recovery' 'reboot-recovery'), (New-Setup 'broken' '1.2.0'), (New-Probe 'rolled-back' 'wait'), (New-Setup 'verify-after' '1.1.0' 'verify'))
     $null = Test-Outcome $second 'upgrade' 'installed'
     $upgraded = Test-Service $second 'upgraded' $server ($automatic + @{ description = 'Serves 1.1.0'; command = '*--start-seconds 8*' })
-    # The administrator's start type stays, the package's own setting does not.
-    $null = Test-Service $second 'upgraded' $worker @{ state = 'Stopped'; start = 'Manual'; recoveryActions = 0 }
+    # The administrator's start type and recovery stay.
+    $null = Test-Service $second 'upgraded' $worker @{ state = 'Stopped'; start = 'Manual'; recoveryActions = 1 }
     $repaired = Get-Member2 (Get-Member2 (Get-Json $second 'repaired') 'services') $server
     Add-Check 'repair/a rerun leaves the service running' ((Get-Member2 $upgraded 'processId') -gt 0 -and (Get-Member2 $upgraded 'processId') -eq (Get-Member2 $repaired 'processId')) "process $(Get-Member2 $upgraded 'processId') then $(Get-Member2 $repaired 'processId')"
     $null = Test-Outcome $second 'broken' 'rolled_back' 'service_start_failed'
@@ -212,6 +226,68 @@ function Invoke-AdoptRow {
     $null = Test-Service $run 'adopted' $worker @{ state = 'Running' }
     $document = Test-Outcome $run 'uninstall' 'uninstalled'
     Add-Check 'uninstall/the services are gone at once' ((Get-Codes $document) -notcontains 'service_delete_pending') ((Get-Codes $document) -join ',')
+    $left = Get-Member2 (Get-Json $run 'gone') 'services'
+    Add-Check 'gone/no service left' ($null -ne $left -and @($left.PSObject.Properties).Count -eq 0) ($left | ConvertTo-Json -Compress)
+}
+
+function Invoke-AdministratorRow {
+    $account = @('--service', $server, 'account', '.\TigerSetupSvc')
+    $password = @('--service', $server, 'password-file', "$stage\password.txt")
+    $first = Invoke-Job -Name 'administrator-install' -First -Logs @("$stage\install.log") -Commands @(
+        (New-Probe 'account' 'account'), (New-Setup 'refused' '1.0.0' -More ($account + @('--service', $server, 'password-file', "$stage\wrong.txt"))),
+        (New-Setup 'failed' '1.0.0' -More ($account + $password + @('--fault', 'before_commit:fail'))), (New-Probe 'taken-back'),
+        (New-Setup 'install' '1.0.0' -More ($account + $password)), (New-Probe 'installed'), (New-Probe 'hardened' 'harden'))
+    $null = Test-Outcome $first 'refused' 'failed' 'service_account_refused'
+    $null = Test-Outcome $first 'failed' 'rolled_back'
+    $left = Get-Member2 (Get-Json $first 'taken-back') 'services'
+    Add-Check 'taken-back/no service left' ($null -ne $left -and @($left.PSObject.Properties).Count -eq 0) ($left | ConvertTo-Json -Compress)
+    Add-Check 'taken-back/the right to log on is gone' ((Get-Member2 (Get-Json $first 'taken-back') 'logonRight') -eq $false)
+    $null = Test-Outcome $first 'install' 'installed'
+    $mine = @{ state = 'Running'; account = '.\TigerSetupSvc' }
+    $null = Test-Service $first 'installed' $server $mine
+    Add-Check 'installed/the account may log on as a service' ((Get-Member2 (Get-Json $first 'installed') 'logonRight') -eq $true)
+    $hardened = Get-Member2 (Get-Member2 (Get-Json $first 'hardened') 'services') $server
+
+    $second = Invoke-Job -Name 'administrator-upgrade' -Commands @(
+        (New-Setup 'upgrade' '1.1.0'), (New-Probe 'upgraded'), (New-Setup 'inspect' '1.1.0' 'inspect'),
+        (New-Setup 'broken' '1.2.0'), (New-Probe 'rolled-back'),
+        (New-Setup 'given-back' '1.1.0' 'repair' @('--service', $server, 'recovery', 'default')), (New-Probe 'after'),
+        (New-Setup 'uninstall' '1.1.0' 'uninstall'), (New-Probe 'gone'))
+    $null = Test-Outcome $second 'upgrade' 'installed'
+    $kept = $mine + @{ dependsOn = 'Winmgmt'; onErrorExit = 1; recoveryActions = 2; description = 'Ask the server team first'; access = Get-Member2 $hardened 'access' }
+    Add-Check 'hardened/the access rules were changed' ((Get-Member2 $hardened 'access') -like '*S-1-5-32-547*' -or (Get-Member2 $hardened 'access') -like '*;;;PU)*') (Get-Member2 $hardened 'access')
+    $null = Test-Service $second 'upgraded' $server ($kept + @{ command = '*--start-seconds 8*' })
+    $settings = @(@(Get-Member2 (Get-Member2 (Get-Json $second 'inspect') 'owned') 'services') | Where-Object { $_.name -eq $server } | ForEach-Object { $_.administrator_settings }) -join ','
+    Add-Check 'inspect/names what is the administrators' ($settings -eq 'account,recovery,description') $settings
+    $null = Test-Outcome $second 'broken' 'rolled_back' 'service_start_failed'
+    $null = Test-Service $second 'rolled-back' $server $kept
+    $document = Test-Outcome $second 'given-back' 'installed'
+    Add-Check 'given-back/says so' ((Get-Codes $document) -contains 'service_setting_reset') ((Get-Codes $document) -join ',')
+    $null = Test-Service $second 'after' $server ($mine + @{ recoveryActions = 3; onErrorExit = 0; dependsOn = 'Winmgmt' })
+    $null = Test-Outcome $second 'uninstall' 'uninstalled'
+    $left = Get-Member2 (Get-Json $second 'gone') 'services'
+    Add-Check 'gone/no service left' ($null -ne $left -and @($left.PSObject.Properties).Count -eq 0) ($left | ConvertTo-Json -Compress)
+}
+
+function Invoke-MigrateRow {
+    param([string] $Old, [string] $Version, [string] $OldName, [string] $Change, [string[]] $Silent, [hashtable] $Expected)
+    $run = Invoke-Job -Name "migrate-$Old" -First -Logs @("$stage\migrate.log") -Commands @(
+        @{ name = 'old'; executable = $guest[$Old]; arguments = $Silent; timeoutSeconds = 300 }, (New-Probe 'before'), (New-Probe 'changed' $Change),
+        (New-Setup 'failed' $Version -More @('--fault', 'before_commit:fail')), (New-Probe 'between'),
+        (New-Setup 'migrate' $Version), (New-Probe 'migrated'), (New-Setup 'verify' $Version 'verify'),
+        (New-Setup 'uninstall' $Version 'uninstall'), (New-Probe 'gone'))
+    $null = Test-Service $run 'before' $OldName @{ state = 'Running'; start = 'Auto'; account = 'LocalSystem' }
+    # The old installer's part cannot be taken back; what it had is kept for
+    # the next run.
+    $null = Test-Outcome $run 'failed' 'rolled_back'
+    $left = Get-Member2 (Get-Json $run 'between') 'services'
+    Add-Check 'between/no service left' ($null -ne $left -and @($left.PSObject.Properties).Count -eq 0) ($left | ConvertTo-Json -Compress)
+    Add-Check 'between/the old installation is gone' ((Get-Member2 (Get-Json $run 'between') 'oldInstallation') -eq $false)
+    $null = Test-Outcome $run 'migrate' 'installed'
+    $null = Test-Service $run 'migrated' $server ($Expected + @{ account = "NT SERVICE\$server"; displayName = 'TigerSetup test server' })
+    $null = Test-Service $run 'migrated' $worker @{ state = 'Running' }
+    Add-Check 'verify/ok' ([string] (Get-Member2 (Get-Json $run 'verify') 'status') -eq 'ok') ((Get-Codes (Get-Json $run 'verify')) -join ',')
+    $null = Test-Outcome $run 'uninstall' 'uninstalled'
     $left = Get-Member2 (Get-Json $run 'gone') 'services'
     Add-Check 'gone/no service left' ($null -ne $left -and @($left.PSObject.Properties).Count -eq 0) ($left | ConvertTo-Json -Compress)
 }
@@ -267,6 +343,16 @@ try {
             switch ($row) {
                 'cycle' { Invoke-CycleRow }
                 'adopt' { Invoke-AdoptRow }
+                'administrator' { Invoke-AdministratorRow }
+                'migrate-nsis' {
+                    Invoke-MigrateRow -Old 'nsis' -Version '1.3.0' -OldName 'TigerSetupOldServer' -Change 'old-arguments' -Silent @('/S') `
+                        -Expected @{ state = 'Running'; start = 'Auto'; environment = 'TIGER=1'; recoveryActions = 3; command = '*TigerSetupTestService\bin\server.exe" --service TigerSetupOldServer*--start-seconds 1' }
+                }
+                'migrate-inno' {
+                    # The worker depends on the server and starts it.
+                    Invoke-MigrateRow -Old 'inno' -Version '1.4.0' -OldName $server -Change 'old-start' -Silent @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
+                        -Expected @{ state = 'Running'; start = 'Manual'; recoveryActions = 1; command = '*TigerSetupTestService\bin\server.exe" --service TigerSetupTestServer*--stop-seconds 1' }
+                }
                 'poweroff-held' {
                     # Operations 1 and 2 hold the worker and the server.
                     $read = Invoke-PowerOffRow -Row $row -Fault 'after_applied@2:hold:60' -RecoverWith '1.1.0' -Direction 'forward'

@@ -20,7 +20,7 @@ directory drives it and never modifies it.
 | `Invoke-ExplicitRegistryRow.ps1` | the explicit registry location row of `TigerSetup-Validation.md` §5.3 on the real machine hive: a `[[registry]]` value outside `Software` written over what Windows had, kept and repaired, preserved where an administrator changed it, and put back at uninstall, on `packages/test-explicit-registry` or any machine-only package that declares one |
 | `Invoke-CompletionRows.ps1` | PowerShell completion on `packages/test-completion`: the installing user's profiles activated for Windows PowerShell 5.1 and PowerShell 7 in user scope and by an administrator on their own desktop, no other account's profiles touched, the user's own profile content restored byte for byte |
 | `guest/Invoke-CompletionProbe.ps1` | the guest half of the completion rows: the profiles of the account it runs as, and the completions a new shell offers |
-| `Invoke-ServiceRows.ps1` | Windows services on `packages/test-service` against the real Service Control Manager: the lifecycle with slow, crashing and held-open services, a script's service taken over, and the power lost during an upgrade |
+| `Invoke-ServiceRows.ps1` | Windows services on `packages/test-service` against the real Service Control Manager: the lifecycle with slow, crashing and held-open services, a script's service taken over, an administrator's choices, migration from NSIS and Inno Setup, and the power lost during an upgrade |
 | `guest/Invoke-ServiceProbe.ps1` | the guest half of the service rows: the services as Windows holds them and the logs they wrote |
 | `Test-LabScripts.ps1` | the static gate: every script parses, no function reads a variable nothing declares, and no function starts a lab job without saying what it starts from (`Get-TigerSetupRowStepPolicy`, or the lab's `EntryPolicy`/`ExitPolicy`); and the help source check's verdicts on CRLF-only, LF-only, mixed and changed text, against a throwaway repository |
 | `results/` | row results, lab artifacts and generated specifications per run; ignored by Git |
@@ -646,7 +646,7 @@ encodings against relocated folders.
 ```powershell
 cargo build --release
 pwsh -File packages\test-service\Build-Package.ps1
-pwsh -File lab\Invoke-ServiceRows.ps1                       # all four
+pwsh -File lab\Invoke-ServiceRows.ps1                       # all seven
 pwsh -File lab\Invoke-ServiceRows.ps1 -Rows cycle,adopt
 ```
 
@@ -663,6 +663,15 @@ row starts from the baseline.
   it.
 - **adopt** — version 0.9.0 has no service; a script registers one; the
   upgrade takes it over with its account and arguments.
+- **administrator** — a local account made in the guest, with a random
+  password in a file: the wrong password is refused, a failed run takes the
+  right to log on as a service back, and an upgrade without any switch keeps
+  the account and what `sc.exe` changed since — recovery, a dependency, the
+  description, the access rules. The recovery is then given back.
+- **migrate-nsis**, **migrate-inno** — an old installation made by a real NSIS
+  or Inno Setup installer (`packages/test-service/legacy`, built with the
+  installed compilers), its service changed by hand, migrated by a run that
+  fails after the old uninstaller finished and then by one that does not.
 - **poweroff-held** — the power goes with both services held. At boot they
   stay stopped; the new installer finishes the upgrade.
 - **poweroff-released** — the power goes before the commit, with the new

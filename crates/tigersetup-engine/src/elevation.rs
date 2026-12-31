@@ -190,6 +190,10 @@ pub fn arguments_for(intent: Intent, options: &RunOptions) -> Vec<String> {
         out.push(name.clone());
         out.push(value.as_text());
     }
+    for choice in &options.services {
+        out.push("--service".into());
+        out.extend(choice.iter().cloned());
+    }
     if !options.install_dependencies {
         out.push("--no-dependency-install".into());
     }
@@ -518,6 +522,7 @@ mod tests {
             quiet: true,
             install_dependencies: false,
             log_path: Some(PathBuf::from("C:\\Temp\\run.log")),
+            services: vec![["App".into(), "password-file".into(), "C:\\p.txt".into()]],
             faults: vec![FaultSpec::parse("after_rename@3:crash:skip_flush").unwrap()],
             ..RunOptions::default()
         };
@@ -528,6 +533,10 @@ mod tests {
                 "--quiet",
                 "--scope",
                 "machine",
+                "--service",
+                "App",
+                "password-file",
+                "C:\\p.txt",
                 "--no-dependency-install",
                 "--lang",
                 "en-US",

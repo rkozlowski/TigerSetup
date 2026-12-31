@@ -32,10 +32,10 @@ use tigersetup_format::metadata::{ServiceAccount, ServiceStart};
 use crate::action::expand_for;
 use crate::plan::{absolute, to_relative};
 use crate::resource::predicate::{self, Options};
-use crate::win::process::join_arguments;
+use crate::win::process::{join_arguments, split_arguments};
 use crate::win::service::{
-    self, Config, Extras, FailureAction, Recovery, SID_UNRESTRICTED, StartType, arguments_of,
-    program_of, same_program,
+    self, Config, Extras, FailureAction, Password, Recovery, SID_UNRESTRICTED, StartType,
+    arguments_of, program_of, same_program,
 };
 use crate::{Error, Result};
 
@@ -131,6 +131,8 @@ impl Setting {
     fn same(self, a: &str, b: &str) -> bool {
         match self {
             Setting::Account => service::same_account(a, b),
+            // Another installer quotes what needs no quotes.
+            Setting::Arguments => split_arguments(a) == split_arguments(b),
             _ => a == b,
         }
     }
@@ -180,6 +182,10 @@ pub struct ThisRun {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<StartType>,
+    /// A password comes with it, for the account named here or the one the
+    /// service has; the password itself is nowhere but in the run's memory.
+    #[serde(default)]
+    pub password: bool,
     /// The settings that are the package's again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defaults: Vec<Setting>,
@@ -192,6 +198,10 @@ pub struct Resolved {
     pub config: Config,
     #[serde(default)]
     pub kept: BTreeMap<Setting, String>,
+    /// This run lets the account log on as a service, and a rollback takes
+    /// that back.
+    #[serde(default)]
+    pub grants_logon: bool,
 }
 
 impl Resolved {
@@ -453,6 +463,187 @@ pub struct Merge {
     pub reset: Vec<Setting>,
 }
 
+/// What the command line says about one service.
+#[derive(Debug, Clone, Default)]
+pub struct Choice {
+    pub run: ThisRun,
+    pub password: Option<Password>,
+}
+
+/// By the service's name in lower case.
+pub type Choices = BTreeMap<String, Choice>;
+
+/// Refuses a `--service <name> <setting> <value>` that says nothing the
+/// package has. A password file is not read.
+pub fn check_choices(metadata: &Metadata, words: &[[String; 3]]) -> Result<()> {
+    parse_choices(metadata, words, |_| Ok(Password::new(""))).map(|_| ())
+}
+
+/// What the command line says about the package's services, the password
+/// files read.
+pub fn choices(metadata: &Metadata, words: &[[String; 3]]) -> Result<Choices> {
+    parse_choices(metadata, words, Password::from_file)
+}
+
+fn parse_choices(
+    metadata: &Metadata,
+    words: &[[String; 3]],
+    password: impl Fn(&Path) -> Result<Password>,
+) -> Result<Choices> {
+    let mut choices = Choices::new();
+    for [name, setting, value] in words {
+        let Some(service) = metadata
+            .services
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+        else {
+            return Err(Error::new(
+                "service_unknown",
+                format!("the package declares no service {name:?}"),
+            ));
+        };
+        let choice = choices
+            .entry(service.name.to_ascii_lowercase())
+            .or_default();
+        let bad = |takes: &str| {
+            Error::new(
+                "service_value_invalid",
+                format!("--service {name} {setting} takes {takes}, not {value:?}"),
+            )
+        };
+        if value == "default" {
+            match Setting::ALL.into_iter().find(|s| s.as_str() == setting) {
+                Some(setting) => choice.run.defaults.push(setting),
+                None if setting == "all" => choice.run.defaults = Setting::ALL.to_vec(),
+                None => {
+                    return Err(Error::new(
+                        "service_setting_unknown",
+                        format!(
+                            "a service has no setting {setting:?}; it has all, {}",
+                            Setting::ALL.map(Setting::as_str).join(", ")
+                        ),
+                    ));
+                }
+            }
+            continue;
+        }
+        match setting.as_str() {
+            "account" => {
+                choice.run.account = Some(match value.as_str() {
+                    "virtual" => virtual_account(&service.name),
+                    "local-service" => account_name(ServiceAccount::LocalService, ""),
+                    "network-service" => account_name(ServiceAccount::NetworkService, ""),
+                    "local-system" => account_name(ServiceAccount::LocalSystem, ""),
+                    named
+                        if named.contains(['\\', '@'])
+                            && !named.contains(|c: char| c.is_control() || c == '"')
+                            && !named.starts_with('\\')
+                            && !named.ends_with('\\') =>
+                    {
+                        named.to_string()
+                    }
+                    _ => {
+                        return Err(bad(
+                            r"default, virtual, local-service, network-service, local-system, DOMAIN\user, .\user or DOMAIN\managed$",
+                        ));
+                    }
+                });
+            }
+            "start" => {
+                choice.run.start = Some(match value.as_str() {
+                    "automatic" => StartType::Automatic,
+                    "delayed" => StartType::Delayed,
+                    "manual" => StartType::Manual,
+                    "disabled" => StartType::Disabled,
+                    _ => return Err(bad("default, automatic, delayed, manual or disabled")),
+                });
+            }
+            "password-file" => {
+                choice.password = Some(password(Path::new(value))?);
+                choice.run.password = true;
+            }
+            other => {
+                return Err(Error::new(
+                    "service_setting_unknown",
+                    format!(
+                        "--service {name} sets account, password-file or start, and puts any setting back with default; not {other:?}"
+                    ),
+                ));
+            }
+        }
+    }
+    for (name, choice) in &choices {
+        if let (Some(account), Some(_)) = (&choice.run.account, &choice.password)
+            && !service::needs_password(account)
+        {
+            return Err(Error::new(
+                "service_value_invalid",
+                format!("service {name}: {account} is an account without a password"),
+            ));
+        }
+    }
+    Ok(choices)
+}
+
+/// Gives each service what the command line says about it, and refuses
+/// before anything is changed what could not be done or undone later:
+/// `services` is what the machine holds.
+pub fn apply_choices(
+    services: &service::Store,
+    desired: &mut [Spec],
+    choices: &Choices,
+) -> Result<()> {
+    for (name, choice) in choices {
+        let Some(spec) = desired
+            .iter_mut()
+            .find(|s| s.config.name.eq_ignore_ascii_case(name))
+        else {
+            return Err(Error::new(
+                "service_unknown",
+                format!("service {name} is not installed with the options of this run"),
+            ));
+        };
+        spec.run = Some(choice.run.clone());
+        let current = services.config(name)?;
+        let has = current.as_ref().map(|current| current.account.as_str());
+        let wants = match &choice.run.account {
+            Some(account) => Some(account.as_str()),
+            None if choice.run.defaults.contains(&Setting::Account) => {
+                Some(spec.config.account.as_str())
+            }
+            None => has,
+        };
+        // One this version's program does not run is judged by the plan, or is
+        // an earlier installer's.
+        if let (Some(current), Some(wants)) = (
+            current.as_ref().filter(|current| spec.is_ours(current)),
+            wants,
+        ) {
+            let then = Config {
+                account: wants.to_string(),
+                ..current.clone()
+            };
+            check_account(spec, current, &then)?;
+        }
+        match (wants, &choice.password) {
+            (Some(account), Some(password)) if service::needs_password(account) => {
+                services.check_password(account, password)?;
+            }
+            (_, Some(_)) => {
+                return Err(Error::new(
+                    "service_value_invalid",
+                    format!("service {name} has a password file, and no account that takes one"),
+                ));
+            }
+            (Some(account), None) if has.is_none() && service::needs_password(account) => {
+                return Err(password_required(name, account));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Refuses to stop `held` while a running service that is not among them
 /// depends on one of them.
 pub fn check_dependents<'a>(
@@ -476,6 +667,66 @@ pub fn check_dependents<'a>(
         }
     }
     Ok(())
+}
+
+/// Deletes what an earlier installer's uninstaller left of `recorded`: a
+/// service that is still registered as it was recorded, stopped, and names
+/// a program that is gone. Answers the names.
+pub fn finish_legacy(services: &service::Store, recorded: &[Before]) -> Result<Vec<String>> {
+    let plain = |command: &str| command.replace('"', "").to_lowercase();
+    let mut deleted = Vec::new();
+    for before in recorded {
+        let config = &before.config;
+        // Recorded with its program in quotes.
+        let program = config.command_line.split('"').nth(1).unwrap_or_default();
+        let stopped = services
+            .status(&config.name)?
+            .is_some_and(|status| status.state == service::State::Stopped);
+        if stopped
+            && !program.is_empty()
+            && !Path::new(program).exists()
+            && services
+                .config(&config.name)?
+                .is_some_and(|now| plain(&now.command_line) == plain(&config.command_line))
+        {
+            services.delete(&config.name)?;
+            deleted.push(config.name.clone());
+        }
+    }
+    Ok(deleted)
+}
+
+/// Refuses a change of account that needs a password nobody can give: to an
+/// account whose password the run was not given, or away from one, which a
+/// rollback could not put back.
+pub fn check_account(spec: &Spec, now: &Config, then: &Config) -> Result<()> {
+    if service::same_account(&now.account, &then.account) {
+        return Ok(());
+    }
+    let name = &now.name;
+    if service::needs_password(&now.account) {
+        return Err(Error::new(
+            "service_account_not_reversible",
+            format!(
+                "service {name} logs on as {}, and Windows does not give its password out, so a run that failed could not put the account back; change the account with the Services console, and it is kept from then on",
+                now.account
+            ),
+        ));
+    }
+    if service::needs_password(&then.account) && !spec.run.as_ref().is_some_and(|run| run.password)
+    {
+        return Err(password_required(name, &then.account));
+    }
+    Ok(())
+}
+
+fn password_required(name: &str, account: &str) -> Error {
+    Error::new(
+        "service_password_required",
+        format!(
+            "service {name} is to log on as {account}: give its password with --service {name} password-file <path>"
+        ),
+    )
 }
 
 /// The services an earlier installer's uninstaller is about to take away,
@@ -511,9 +762,20 @@ pub fn before_legacy(
             if !spec.is_ours(&config) && !theirs {
                 return Err(Spec::name_in_use(&config));
             }
-            if service::needs_password(&config.account)
-                && spec.run.as_ref().is_none_or(|run| run.account.is_none())
-            {
+            // The account has to be named: once the service is gone,
+            // nothing else says which one it was.
+            let run = spec.run.as_ref();
+            let wants = match run {
+                Some(run) if run.account.is_some() => run.account.as_deref(),
+                Some(run) if run.defaults.contains(&Setting::Account) => {
+                    Some(spec.config.account.as_str())
+                }
+                _ => None,
+            };
+            let named = wants.is_some_and(|account| {
+                !service::needs_password(account) || run.is_some_and(|run| run.password)
+            });
+            if service::needs_password(wants.unwrap_or(&config.account)) && !named {
                 return Err(Error::new(
                     "service_credentials_required",
                     format!(
@@ -652,6 +914,7 @@ pub fn merged(
         resolved: Resolved {
             config: target,
             kept,
+            grants_logon: false,
         },
         preserved,
         reset,
@@ -815,6 +1078,15 @@ mod tests {
         );
         assert_eq!(target.description, declared.config.description);
         assert_eq!(preserved, ["arguments"]);
+        // The old installer's own arguments, quoted its way, are not.
+        declared.replaces.as_mut().unwrap().registered.insert(
+            Setting::Arguments,
+            join_arguments(&["run".into(), r"D:\Data".into()]),
+        );
+        current.command_line = format!("\"{old_program}\" \"run\" \"D:\\Data\"");
+        let (target, preserved) = merge(&declared, None, Some(&current));
+        assert_eq!(target.command_line, declared.config.command_line);
+        assert!(preserved.is_empty());
         // Another program's arguments mean nothing to this one, and the
         // old service's own account is the new one's own.
         current.name = "OldApp".into();
