@@ -2085,3 +2085,33 @@ missing has no explanation.
 deleted when it starts, and unique names wherever there is a choice.
 
 **Prevented by:** `an_installation_right_after_an_uninstallation_keeps_its_uninstaller`.
+
+## A full host disk pauses the guests, and the rows then fail as something else
+
+**Area:** every lab run, above all one beside a `cargo` build or another
+project's run
+
+**Status:** Active
+
+**Symptom:** a row fails with "PowerShell Direct did not become ready", and the
+ones after it with `BUSY` or "Cannot admit VM … while registered VM states are
+unsettled". It cost a whole run twice.
+
+**Cause:** the guests' differencing disks grow on the drive the builds write
+to; two guests held 16 GB. When it is full, Hyper-V pauses **every** running
+guest, those of other sessions included (`PausedCritical`), and the Lab admits
+no job while any VM is in that state. It can stay once there is space again,
+and `Reset-TigerWinLab.ps1` fails on it. The log
+`Microsoft-Windows-Hyper-V-VMMS-Admin`, event 12636, says *Disk Full*.
+
+**Do not:** take the row for evidence either way, or recover another session's
+VM: it may hold that session's work.
+
+**Use instead:** have about 20 GB free for each guest before a run. After a
+pause, free the space, then for the VM of this run alone `Resume-VM` and
+`Reset-TigerWinLab.ps1 -Baseline <name>`, and run the rows again.
+
+**Prevented by:** nothing yet.
+
+**Generalization candidate:** TigerWinLab could refuse a job when the drive of
+its VMs is nearly full, and name the cause when a VM is paused.
