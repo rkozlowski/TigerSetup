@@ -246,7 +246,7 @@ migrations in place: a mutating run migrates the database it opens; a
 read-only reader (`inspect`, `verify`, the wizard working out its flow)
 reads every schema back to the oldest one it understands, so an installation
 made by an earlier engine is described, not refused, until a mutating run
-migrates it. The current schema is 10: version 4 (0.6.0) added the
+migrates it. The current schema is 11: version 4 (0.6.0) added the
 environment-variable and firewall tables and made option values text,
 version 5 (0.7.0) added the `action` and `action_run` tables and nothing
 else, so a reader of a 0.6.0 database sees an installation with no actions
@@ -262,7 +262,11 @@ that engine did; version 8 (0.9.0) added the journal batch an operation
 transitions with (`operation.batch`, §5.4), so an operation an older engine
 journaled has none and is walked on its own, as that engine walked it;
 version 9 (0.16.0) added the `profile_block` table (§5.15) and version 10
-(0.18.0) the `service` table (§5.16), each empty for an older installation.
+(0.18.0) the `service` table (§5.16), each empty for an older installation;
+version 11 (0.19.0) added `legacy_service`, the services an earlier
+installer's uninstaller is about to delete (§5.12), empty but for the run
+that takes them over, and keeps an engine that does not know which settings
+of a service are the administrator's away from the rows that say so.
 
 ### 5.4 Crash consistency
 
@@ -877,9 +881,11 @@ given.
 
 A product moving to TigerSetup from another installer technology declares its
 legacy footprint in the package definition: the legacy installer type and the
-legacy registration key it wrote. The model is generic — Inno Setup is the
-first type, and NSIS or another installer is added as another type, never as
-brand-specific architecture.
+legacy registration key it wrote. The model is generic: a type names the
+switches that make its uninstaller unattended (`inno`, `nsis`) and nothing
+else, and another installer is added as another type, never as
+brand-specific architecture. An MSI product is not one of them: Windows
+Installer removes it by its product code, which an upgrade there changes.
 
 ```toml
 [legacy]
@@ -923,6 +929,20 @@ that bound the registration may already be gone while the old uninstaller is
 still at work, so a run started again at once would find nothing to migrate:
 the failure says the uninstaller was left running, and the remedy is to let it
 finish before installing.
+
+**Its services are recorded before it goes.** The old uninstaller deletes the
+product's Windows service, and with it what an administrator made of it. So
+before it is started, every service the package declares — or says it
+`replaces` (§5.16) — is read whole and stored in the state database, and
+whatever would keep the package from taking it over stops the run while the
+old installation is intact: a service of that name that is neither in the old
+installation nor the package's (`service_name_in_use`), a running service of
+another product that depends on it (`service_dependents_running`), or an
+account whose password would be lost with the service
+(`service_credentials_required`). The transaction that registers the service
+again takes it from there, and its commit removes the record; a run that
+fails in between leaves it for the next one, which replaces it if the service
+is there again.
 
 TigerSetup **prefers a new registration identity** derived from the package
 id. A package may explicitly preserve its legacy registration key name
@@ -1315,33 +1335,75 @@ program = "server/myapp-server.exe"      # an .exe the package installs
 arguments = ["run", "--data", "%PROGRAMDATA%\\MyApp"]
 account = "virtual"                      # default: NT SERVICE\MyAppServer
 start = "automatic"                      # default; "delayed" | "manual" | "disabled"
+restart_after_seconds = [10, 60]         # restart after the first and the second failure
+keep_restarting = true                   # and go on with the last; default: false
+restart_on_error_exit = true             # a stop that reports an error is a failure too; default: a crash alone
 ```
 
 A service belongs to the machine, so every scope of the package must be
 `machine`. Its program is a file of the same package under the same `when`.
 A service may depend on others by name; one of the package's own must be
-declared earlier, because services start in declaration order and stop in the
-reverse. The accounts are the four that need no password — the service's own
+declared earlier and under the same `when`, because services start in
+declaration order and stop in the reverse. The accounts are the four that need no password — the service's own
 virtual account, `local-service`, `network-service`, `local-system` — so no
 credential is ever in a manifest or a log. The service SID is always enabled,
 so `NT SERVICE\<name>` can be given access whatever the account.
 
-**What the package decides, and what an administrator does.** The program,
-the display name, the description, the dependencies, the failure actions and
-the preshutdown time are facts of the package and are written every time. The
-account, the start type and the arguments are choices somebody may make on
-the machine: each is compared with what the installed version declared. Still
-that, it takes the new declaration; changed since, it stays, and the run says
-`service_setting_preserved` where the new version declares another value. The
-password of an account somebody set is never read and never lost: the
-configuration is changed in place.
+**Whose a setting is.** Every run compares three things: what the package
+declares, what the installed version declared, and what the machine has.
+
+| | What it covers | What an upgrade does |
+|---|---|---|
+| **Requirement** | the program; each service in `depends_on`; the arguments with `arguments_required = true` | writes it, and says `service_setting_reset` if that undid somebody's change |
+| **Default** | the display name, the description, the account, the start type, the arguments, the recovery (failure actions, their reset time and what counts as a failure, as one), the preshutdown time, the SID type | writes the new declaration while the machine still has the old one |
+| **Administrator's** | any default that was changed on the machine; a dependency somebody added | keeps it, and says `service_setting_preserved` where the package now declares something else than it did |
+
+A run without anybody at it — a WinGet upgrade — has nothing to say about a
+service, because WinGet does not repeat the switches of the installation; so
+silence never resets anything. What is the administrator's is recorded with
+the installation when the run commits, not worked out again from the values:
+otherwise a version that happens to declare the value somebody had chosen
+would turn the choice back into a default, and the version after it would
+overwrite it. Somebody who puts the declared value back gives the choice up.
+A setting the package leaves open — no description, no preshutdown time —
+is never written and never counted as a choice.
+
+`arguments_required` is for a service that cannot run with other arguments.
+There is no such word for the account, the start type or the recovery: a
+package that starts a service an administrator disabled, in an unattended
+upgrade, is what this section exists to prevent.
+
+The configuration is changed in place, never by deleting the service and
+creating it again. Its password, access rules, required privileges,
+environment and triggers are therefore not TigerSetup's to lose, and it does
+not write them.
 
 **Whose service it is** is decided by its program. A service of the declared
 name that runs the installed program is the product's — also one an earlier
-installer's script registered, which is taken over with its account, start
-type and arguments. One that runs something else belongs to somebody else: an
+installer's script registered, which is taken over: its display name and
+description become the package's, and its other settings are taken for the
+administrator's where they differ. One that runs something else belongs to somebody else: an
 installing run ends with `service_name_in_use` before it changes anything,
 and an uninstall leaves the service alone (`service_changed_preserved`).
+
+**A service another installer registered** is recorded before that
+installer's uninstaller deletes it (§5.12), and the new one is registered
+with what was the administrator's, its access rules, privileges and
+environment included, and runs if the old one ran. There is no record of what
+that installer had declared, so every difference counts as a choice — unless
+the package says what the old installer gave it:
+
+```toml
+replaces = { name = "MyAppSvc", account = "local-system", start = "automatic", arguments = ["serve"] }
+```
+
+Each part is optional; `name` is for a service that was called something
+else. Arguments are carried only to a program of the same file name: those of
+a wrapper (nssm, WinSW) mean nothing to the product's own service. A
+dependency on a service that went with the old installation is dropped.
+
+The name is a service's identity. A package that gives its service another
+name in a later version removes the one and creates the other, as new.
 
 **One run.** The services are operations of the transaction, each with its
 undo record durable before the change:
@@ -1357,11 +1419,13 @@ KeepService     nothing about the installation changes, so the service is not to
 ```
 
 - **A held service stays stopped.** Holding sets an automatic service to
-  manual and takes its failure actions away before stopping it, so neither a
-  restart of Windows nor a recovery action starts a program whose files are
-  being replaced. The hold is over only when the process has let its program
-  file go. A pre-install action may start the service for its own work; it is
-  stopped again before the first file changes.
+  manual and takes its failure actions away before stopping it, so a restart
+  of Windows does not start a program whose files are being replaced. The
+  hold is over only when the process has let its program file go. A
+  pre-install action may start the service for its own work; before the first
+  file changes it is stopped again and *disabled* until its files are in
+  place, because a restart that Windows queued after a failure cannot be
+  cancelled and only a disabled service is not restarted.
 - **A start or a stop may take as long as it says it does.** The timeouts
   bound the time *without progress* — the checkpoint a service reports while
   it starts or stops — so a database recovering for ten minutes is not a
@@ -1379,7 +1443,8 @@ KeepService     nothing about the installation changes, so the service is not to
 - **An uninstall removes the service last**, after the post-uninstall
   actions, because removal is what cannot be undone exactly: a rolled-back
   uninstall registers it again from its recorded configuration
-  (`service_recreated`). Windows keeps a removed service listed while any
+  (`service_recreated`), its access rules, privileges and environment
+  included. Windows keeps a removed service listed while any
   program holds it open; the run waits for a while and then says so
   (`service_delete_pending`), and an installation that finds one waits for it
   to go.
@@ -1389,18 +1454,23 @@ KeepService     nothing about the installation changes, so the service is not to
 - **The Restart Manager is not asked about the services** (§5.10): it would
   stop them a second time and start them at a time of its own.
 
-**After a power failure during an upgrade** the services stay stopped and
-manual until the next run of the product's installer or uninstaller settles
+**After a power failure during an upgrade** the services stay stopped, and
+manual or disabled, until the next run of the product's installer or uninstaller settles
 the transaction. Starting them at boot could run a program of one version on
 files, or data, of the other.
 
 **Verify** reports a service that is gone (`service_missing`) or runs another
 program (`service_program_changed`), and nothing an administrator may have
-set. **Repair** registers a missing service again and writes the package's
-facts. `inspect --json` lists each service with its configuration and state.
+set. **Repair** registers a missing service again and writes the
+declaration under the same rules as an upgrade: a repair is no reason to undo
+an administrator's change either. `inspect --json` lists each service with
+its configuration, its state and its `administrator_settings`, the settings
+an upgrade will leave alone.
 
 **What stays the product's.** Everything about data: a post-install action
-grants the service's account access, a pre-install action backs a database up
+grants the service access — to `NT SERVICE\<name>` rather than to the
+account, so that an administrator who changes the account does not lose it —
+and a pre-install action backs a database up
 or upgrades it. Such an action does not register, stop, or start the service
 to do so, and may change the account or the arguments only in place. Another
 service of the same program that the package does not declare is not

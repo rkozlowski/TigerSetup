@@ -344,7 +344,7 @@ display_icon = "MyApp.exe"
 # key_name, display_name, display_version default to the package id, name and version
 
 [legacy]                               # an installation by another technology to replace
-installer_type = "inno"
+installer_type = "inno"                # or "nsis"
 registration_key = "{E718860E-EDE4-4ACC-8235-BCF1DD40FC25}_is1"
 
 [[dependencies]]                       # see Dependencies
@@ -433,7 +433,7 @@ form WinGet orders the same way.
 | Offer to start the application when setup finishes | `[launch]` — a check box on the completion page of an interactive install or upgrade; see [Launch after install](#launch-after-install). |
 | PowerShell tab completion for your command | `[[completion]]` — made at build time from a TigerCli application, a generator or a supplied script, and activated in the installing user's Windows PowerShell and PowerShell 7 profiles while the command is on `PATH`; see [PowerShell completion](#powershell-completion). |
 | Run your own program or script at install or uninstall time | `[[actions]]` — a packaged or installed executable, PowerShell or batch script at `pre-install`, `post-install`, `pre-uninstall` or `post-uninstall`; see [Custom actions](#custom-actions). Reach for a typed resource first: an action is not rolled back. |
-| Replace an Inno Setup installation | `[legacy]` — see [Upgrades, repair and uninstall](#upgrades-repair-and-uninstall). |
+| Replace an Inno Setup or NSIS installation | `[legacy]` — see [Upgrades, repair and uninstall](#upgrades-repair-and-uninstall). |
 | Custom install root | `[install] user_root` / `machine_root`; the user can still choose another root in the wizard or with `--install-root` unless the manifest pins one. |
 | Branding | `[package] icon`, `[installer] icon` — see [Branding and installer identity](#branding-and-installer-identity). |
 | WinGet manifests | `tiger-setup winget prepare` / `finalize` — see [Distribution](#distribution). |
@@ -558,8 +558,8 @@ refusal and must name one.
   uninstaller, no temporary files, and no empty `TigerSetup` folder.
 - **Migrating from another installer** — declare the legacy footprint and
   the first TigerSetup install removes it first, using that installer's own
-  quiet uninstall command, then installs afresh. Inno Setup is the supported
-  `installer_type`. The Add/Remove Programs identity becomes the package id
+  quiet uninstall command, then installs afresh. The supported
+  `installer_type`s are `inno` and `nsis`. The Add/Remove Programs identity becomes the package id
   (`[registration] key_name` keeps the old name where an external consumer
   requires it).
 
@@ -823,6 +823,8 @@ start = "automatic"                           # default; "delayed" | "manual" | 
 depends_on = ["Tcpip"]                        # services that must run first
 restart_after_seconds = [10, 60]              # restart after the first and the second failure; default: never
 reset_failures_after_seconds = 86400          # default: forget failures after a day
+keep_restarting = true                        # go on with the last interval; default: false
+restart_on_error_exit = true                  # also after a stop that reports an error; default: only after a crash
 preshutdown_timeout_seconds = 180             # default: Windows's own
 start_on_install = true                       # default: true for "automatic" and "delayed"
 start_timeout_seconds = 300                   # default: how long a start may go without progress
@@ -833,27 +835,37 @@ stop_timeout_seconds = 300                    # default: the same for a stop
   changes and start it afterwards if it was running. If it does not reach
   *running*, the run ends with `service_start_failed` and the previous
   version comes back, its service running again.
-- **Changes made on the machine stay**: an account, a start type or arguments
-  an administrator set are kept through upgrades. Everything else is the
-  package's.
+- **What you declare is a default, and changes made on the machine stay.** An
+  account, a start type, arguments, recovery or any other setting an
+  administrator changed is kept by every upgrade, unattended ones included,
+  and so is a dependency they added; what nobody changed follows your next
+  version. The program and the services in `depends_on` are always yours. If
+  the service cannot run with other arguments, say `arguments_required = true`.
 - **A service an earlier installer registered** under the same name with the
   same program is taken over as it is configured. A service of that name with
   another program is not touched, and the run ends with `service_name_in_use`.
+- **Moving from Inno Setup or NSIS**: with `[legacy]`, the old installer's
+  uninstaller deletes the service, and TigerSetup registers it again with what
+  an administrator had set. Say what the old installer had registered, so that
+  its defaults are not mistaken for somebody's choice:
+  `replaces = { name = "MyAppSvc", account = "local-system" }` (also `start`
+  and `arguments`; every part is optional).
 - **Uninstall** stops and removes the service. Its data is yours to keep or
   remove.
 - A service that takes long to start or stop should report progress
   (`SetServiceStatus` with a rising checkpoint); the timeouts only bound the
   time without any.
-- For work around the service, such as granting its account access to a
-  folder or upgrading a database, use a custom action. TigerSetup has the
+- For work around the service, such as granting it access to a folder —
+  `icacls "%ProgramData%\MyApp" /grant "NT SERVICE\MyAppServer:(OI)(CI)M"`
+  works whatever account it runs under — or upgrading a database, use a custom action. TigerSetup has the
   service stopped when a `pre-install` action runs and starts it after the
   `post-install` ones.
 - After a power failure during an upgrade, the service stays stopped until
   the installer or the uninstaller is run again and settles the interrupted
   run.
 
-`verify` reports a missing service, `inspect --json` shows its configuration
-and state, and [`TigerSetup-Design.md` §5.16](TigerSetup-Design.md#516-windows-services)
+`verify` reports a missing service, `inspect --json` shows its configuration,
+its state and which settings are an administrator's, and [`TigerSetup-Design.md` §5.16](TigerSetup-Design.md#516-windows-services)
 has the whole contract.
 
 ## Custom actions

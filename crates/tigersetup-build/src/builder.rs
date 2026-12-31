@@ -14,8 +14,8 @@ use tigersetup_format::metadata::{
     AppPath, ContextMenuTarget, ContextMenuVerb, Directory, Engine, EnvironmentVariable,
     File as MetaFile, FileAssociation, FirewallAction, FirewallDirection, FirewallProtocol,
     FirewallRule, Install, Launch, Legacy, Metadata, OptionChoice, OptionKind, Package, PathEntry,
-    Registration, RegistryKind, RegistryRoot, RegistryValue, Role, SCHEMA, Service, ServiceStart,
-    Shortcut, ShortcutLocation, UrlProtocol,
+    Registration, RegistryKind, RegistryRoot, RegistryValue, ReplacedArguments, ReplacedService,
+    Role, SCHEMA, Service, ServiceStart, Shortcut, ShortcutLocation, UrlProtocol,
 };
 use tigersetup_format::payload::{Compression, PayloadStats};
 use tigersetup_format::version::ProductVersion;
@@ -396,6 +396,26 @@ pub fn metadata_for(
                 start_timeout_seconds: s.start_timeout_seconds.unwrap_or(300),
                 stop_timeout_seconds: s.stop_timeout_seconds.unwrap_or(300),
                 when: predicate_of(s.when.as_ref(), None),
+                keep_restarting: s.keep_restarting,
+                restart_on_error_exit: s.restart_on_error_exit,
+                arguments_required: s.arguments_required,
+                replaces: s.replaces.as_ref().map(|r| ReplacedService {
+                    name: r.name.clone().unwrap_or_default(),
+                    account: r
+                        .account
+                        .as_deref()
+                        .and_then(|word| manifest::service_account(Some(word)))
+                        .unwrap_or_default() as i32,
+                    start: r
+                        .start
+                        .as_deref()
+                        .and_then(|word| manifest::service_start(Some(word)))
+                        .unwrap_or_default() as i32,
+                    arguments: r
+                        .arguments
+                        .clone()
+                        .map(|values| ReplacedArguments { values }),
+                }),
             })
         })
         .collect::<Result<Vec<_>>>()?;

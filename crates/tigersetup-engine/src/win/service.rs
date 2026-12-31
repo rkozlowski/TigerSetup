@@ -30,8 +30,8 @@ use windows_sys::Win32::Foundation::{
     HANDLE,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
-    SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RRF_RT_REG_DWORD, RegCloseKey, RegFlushKey,
@@ -40,6 +40,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use crate::win::registry::{self, Data, Hive, KeyPath, Roots};
 use crate::{Error, Result};
 
 /// The environment variable that redirects the store to a JSON file.
@@ -120,6 +121,10 @@ pub struct Recovery {
     #[serde(default)]
     pub command: String,
     pub actions: Vec<FailureAction>,
+    /// Whether a service that stops by itself and reports an error counts
+    /// as failed too, not only one whose process ends without a word.
+    #[serde(default)]
+    pub on_error_exit: bool,
 }
 
 impl Recovery {
@@ -154,6 +159,12 @@ impl Config {
         serde_json::to_string(self).unwrap_or_default()
     }
 
+    /// Whether the account has a password, which Windows takes and never
+    /// gives back: every one but the built-in, virtual and managed ones.
+    pub fn has_password(&self) -> bool {
+        needs_password(&self.account)
+    }
+
     pub fn deserialize(text: &str) -> Result<Config> {
         serde_json::from_str(text).map_err(|err| {
             Error::new(
@@ -162,6 +173,92 @@ impl Config {
             )
         })
     }
+}
+
+/// What a service has that no package declares and a change in place never
+/// touches. It is lost only with the service, so it is read where one may
+/// have to be registered again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extras {
+    /// Who may query, start, stop and change it, as SDDL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    /// The privileges its process keeps; empty means the account's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub privileges: Vec<String>,
+    /// The `Environment` value of its key, as the registry columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<(String, String)>,
+}
+
+/// A password, given to Windows once and never written anywhere else.
+#[derive(Clone)]
+pub struct Password(Vec<u16>);
+
+impl Password {
+    pub fn new(text: &str) -> Password {
+        Password(wide(text))
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password")
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        for unit in &mut self.0 {
+            // SAFETY: a valid, exclusive reference; volatile so that the
+            // write is not optimized away.
+            unsafe { ptr::write_volatile(unit, 0) };
+        }
+    }
+}
+
+/// `LocalSystem` by any of the names Windows and people give it.
+fn is_local_system(account: &str) -> bool {
+    [
+        "localsystem",
+        r".\localsystem",
+        r"nt authority\system",
+        r"nt authority\localsystem",
+    ]
+    .contains(&account.to_ascii_lowercase().as_str())
+}
+
+fn is_builtin(account: &str) -> bool {
+    is_local_system(account) || has_prefix(account, r"NT AUTHORITY\")
+}
+
+fn has_prefix(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether an account logs on with a password somebody has to know: not a
+/// built-in one, not a virtual one, and not a managed one, whose name ends
+/// with a dollar sign and whose password the domain keeps.
+pub fn needs_password(account: &str) -> bool {
+    !(is_builtin(account) || has_prefix(account, r"NT SERVICE\") || account.ends_with('$'))
+}
+
+/// Whether two names are one account, as far as the names tell.
+pub fn same_account(a: &str, b: &str) -> bool {
+    let plain = |text: &str| {
+        let text = text.replace(' ', "").to_ascii_lowercase();
+        let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+        match text.split_once('\\') {
+            Some((domain, name))
+                if !computer.is_empty() && domain.eq_ignore_ascii_case(&computer) =>
+            {
+                format!(r".\{name}")
+            }
+            _ => text,
+        }
+    };
+    (is_local_system(a) && is_local_system(b)) || plain(a) == plain(b)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +367,54 @@ impl Store {
         }
     }
 
+    /// What the service has beyond its configuration.
+    pub fn extras(&self, name: &str) -> Result<Extras> {
+        match self {
+            Store::Manager => {
+                let access = SERVICE_QUERY_CONFIG | READ_CONTROL;
+                match open(name, access)? {
+                    Some(service) => service.extras(name),
+                    None => Ok(Extras::default()),
+                }
+            }
+            Store::File(path) => Ok(fake::read(path)?
+                .find(name)
+                .map(|s| s.extras.clone())
+                .unwrap_or_default()),
+        }
+    }
+
+    /// Gives a service that was registered again what it had beyond its
+    /// configuration.
+    pub fn restore_extras(&self, name: &str, extras: &Extras) -> Result<()> {
+        if *extras == Extras::default() {
+            return Ok(());
+        }
+        match self {
+            Store::Manager => {
+                let access = SERVICE_CHANGE_CONFIG | WRITE_DAC;
+                let Some(service) = open(name, access)? else {
+                    return Err(failed("service_missing", name, "does not exist"));
+                };
+                service.restore_extras(name, extras)?;
+                flush()
+            }
+            Store::File(path) => fake::change(path, |machine| {
+                if let Some(service) = machine.find_mut(name) {
+                    service.extras = extras.clone();
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    /// Whether a service another depends on is not there. A name that
+    /// starts with `+` is a load-order group, and one Windows will not tell
+    /// about is taken to exist.
+    pub fn is_missing(&self, name: &str) -> bool {
+        !name.starts_with('+') && matches!(self.config(name), Ok(None))
+    }
+
     pub fn status(&self, name: &str) -> Result<Option<Status>> {
         match self {
             Store::Manager => match open(name, SERVICE_QUERY_STATUS)? {
@@ -316,10 +461,10 @@ impl Store {
 
     /// Registers a service. A name that is still marked for deletion is
     /// waited for; a failure after the registration takes it back.
-    pub fn create(&self, config: &Config) -> Result<()> {
+    pub fn create(&self, config: &Config, password: Option<&Password>) -> Result<()> {
         match self {
             Store::Manager => {
-                let service = create(config)?;
+                let service = create(config, password)?;
                 let configured = service.write_extras(None, config);
                 if let Err(err) = configured {
                     // SAFETY: the service just created, by its open handle.
@@ -332,10 +477,12 @@ impl Store {
                 if machine.find(&config.name).is_some() {
                     return Err(failed("service_error", &config.name, "already exists"));
                 }
+                fake::check_password(config, password)?;
                 machine.history.push(format!("create {}", config.name));
                 machine.services.push(fake::Service {
                     config: config.clone(),
                     state: State::Stopped,
+                    extras: Extras::default(),
                 });
                 Ok(())
             }),
@@ -344,12 +491,13 @@ impl Store {
 
     /// Writes `target` over what the service holds now, touching only what
     /// differs: an account somebody gave the service keeps its password as
-    /// long as the account stays.
-    pub fn update(&self, target: &Config) -> Result<()> {
+    /// long as the account stays. `password` is the one of an account the
+    /// service does not have yet, or a new one of the account it has.
+    pub fn update(&self, target: &Config, password: Option<&Password>) -> Result<()> {
         let Some(current) = self.config(&target.name)? else {
             return Err(failed("service_missing", &target.name, "does not exist"));
         };
-        if current == *target {
+        if current == *target && password.is_none() {
             return Ok(());
         }
         match self {
@@ -358,12 +506,15 @@ impl Store {
                 let Some(service) = open(&target.name, access)? else {
                     return Err(failed("service_missing", &target.name, "does not exist"));
                 };
-                service.write(&current, target)?;
+                service.write(&current, target, password)?;
                 service.write_extras(Some(&current), target)?;
                 flush()
             }
             Store::File(path) => fake::change(path, |machine| {
                 if let Some(service) = machine.find_mut(&target.name) {
+                    if !same_account(&service.config.account, &target.account) {
+                        fake::check_password(target, password)?;
+                    }
                     service.config = target.clone();
                 }
                 machine.history.push(format!(
@@ -583,6 +734,8 @@ impl Progress {
 pub const SID_UNRESTRICTED: u32 = SERVICE_SID_TYPE_UNRESTRICTED;
 
 const SERVICE_DELETE: u32 = 0x0001_0000;
+const READ_CONTROL: u32 = 0x0002_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
 
 fn failed(code: &'static str, name: &str, what: &str) -> Error {
     Error::new(code, format!("service {name} {what}"))
@@ -752,7 +905,7 @@ fn enable_shutdown_privilege(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn create(config: &Config) -> Result<Handle> {
+fn create(config: &Config, password: Option<&Password>) -> Result<Handle> {
     let manager = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let name = wide(&config.name);
     let display = wide(&config.display_name);
@@ -777,7 +930,7 @@ fn create(config: &Config) -> Result<Handle> {
                 ptr::null_mut(),
                 dependencies.as_ptr(),
                 account.as_ptr(),
-                ptr::null(),
+                password.map_or(ptr::null(), |p| p.0.as_ptr()),
             )
         };
         if !handle.is_null() {
@@ -889,6 +1042,8 @@ impl Handle {
                 std::slice::from_raw_parts(failure_info.lpsaActions, failure_info.cActions as usize)
             }
         };
+        let flag = self.level(name, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG)?;
+        let flag = unsafe { &*flag.as_ptr().cast::<SERVICE_FAILURE_ACTIONS_FLAG>() };
         let delayed = self.level(name, SERVICE_CONFIG_DELAYED_AUTO_START_INFO)?;
         let delayed = unsafe { &*delayed.as_ptr().cast::<SERVICE_DELAYED_AUTO_START_INFO>() };
         let sid = self.level(name, SERVICE_CONFIG_SERVICE_SID_INFO)?;
@@ -919,10 +1074,73 @@ impl Handle {
                         delay_ms: action.Delay,
                     })
                     .collect(),
+                on_error_exit: flag.fFailureActionsOnNonCrashFailures != 0,
             },
             preshutdown_ms: preshutdown.dwPreshutdownTimeout,
             sid_type: sid.dwServiceSidType,
         })
+    }
+
+    fn extras(&self, name: &str) -> Result<Extras> {
+        let descriptor = self.query(name, |buffer, size, needed| unsafe {
+            QueryServiceObjectSecurity(
+                self.0,
+                DACL_SECURITY_INFORMATION,
+                buffer.cast(),
+                size,
+                needed,
+            )
+        })?;
+        let access = super::acl::dacl_text(descriptor.as_ptr().cast_mut().cast())
+            .map_err(|code| windows("read the access list of", name, code))?;
+        let privileges = self.level(name, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)?;
+        // SAFETY: filled by the manager with this structure and the list it
+        // points at.
+        let privileges = unsafe {
+            read_wide_list(
+                (*privileges
+                    .as_ptr()
+                    .cast::<SERVICE_REQUIRED_PRIVILEGES_INFOW>())
+                .pmszRequiredPrivileges,
+            )
+        };
+        let environment = registry::read_value(&Roots::real(), &service_key(name), "Environment")?
+            .map(|data| (data.kind_name(), data.text()));
+        Ok(Extras {
+            access: Some(access),
+            privileges,
+            environment,
+        })
+    }
+
+    fn restore_extras(&self, name: &str, extras: &Extras) -> Result<()> {
+        if !extras.privileges.is_empty() {
+            let mut list = wide_list(&extras.privileges);
+            let info = SERVICE_REQUIRED_PRIVILEGES_INFOW {
+                pmszRequiredPrivileges: list.as_mut_ptr(),
+            };
+            self.set_level(name, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &info)?;
+        }
+        if let Some((kind, text)) = &extras.environment {
+            let data = Data::from_columns(kind, text)?;
+            registry::write_value(&Roots::real(), &service_key(name), "Environment", &data)?;
+        }
+        if let Some(access) = &extras.access {
+            let set = super::acl::with_descriptor(access, |descriptor| {
+                // SAFETY: an open service handle and a descriptor that lives
+                // for the call.
+                match unsafe {
+                    SetServiceObjectSecurity(self.0, DACL_SECURITY_INFORMATION, descriptor)
+                } {
+                    0 => unsafe { GetLastError() },
+                    _ => ERROR_SUCCESS,
+                }
+            });
+            if set != ERROR_SUCCESS {
+                return Err(windows("restore the access list of", name, set));
+            }
+        }
+        Ok(())
     }
 
     fn running_dependents(&self, name: &str) -> Result<Vec<String>> {
@@ -970,7 +1188,7 @@ impl Handle {
     /// The part of a configuration `ChangeServiceConfigW` writes. The
     /// delayed flag belongs to an automatic service only, so it is cleared
     /// before the start type leaves automatic.
-    fn write(&self, current: &Config, target: &Config) -> Result<()> {
+    fn write(&self, current: &Config, target: &Config, password: Option<&Password>) -> Result<()> {
         if current.start == StartType::Delayed && target.start != StartType::Delayed {
             self.set_delayed(&target.name, false)?;
         }
@@ -983,16 +1201,13 @@ impl Handle {
             current.display_name != target.display_name,
             &target.display_name,
         );
-        let account_differs = !current.account.eq_ignore_ascii_case(&target.account);
+        // A password is written only together with its account.
+        let account_differs =
+            password.is_some() || !current.account.eq_ignore_ascii_case(&target.account);
         let account = changed(account_differs, &target.account);
         // An account that has no password of its own is given an empty one,
         // which a virtual or managed account does not take.
-        let builtin = target.account.eq_ignore_ascii_case("LocalSystem")
-            || target
-                .account
-                .to_ascii_uppercase()
-                .starts_with("NT AUTHORITY\\");
-        let password = (account_differs && builtin).then(|| wide(""));
+        let empty = (account_differs && is_builtin(&target.account)).then(|| wide(""));
         let dependencies =
             (current.depends_on != target.depends_on).then(|| wide_list(&target.depends_on));
         let start = if current.start.code() == target.start.code() {
@@ -1014,7 +1229,7 @@ impl Handle {
                 ptr::null_mut(),
                 pointer(&dependencies),
                 pointer(&account),
-                pointer(&password),
+                password.map_or(pointer(&empty), |p| p.0.as_ptr()),
                 pointer(&display),
             )
         };
@@ -1070,6 +1285,10 @@ impl Handle {
                 lpsaActions: actions.as_mut_ptr(),
             };
             self.set_level(name, SERVICE_CONFIG_FAILURE_ACTIONS, &info)?;
+            let flag = SERVICE_FAILURE_ACTIONS_FLAG {
+                fFailureActionsOnNonCrashFailures: target.recovery.on_error_exit as i32,
+            };
+            self.set_level(name, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag)?;
         }
         if current.is_none_or(|c| c.sid_type != target.sid_type) {
             let info = SERVICE_SID_INFO {
@@ -1108,6 +1327,14 @@ impl Handle {
         }
         Ok(())
     }
+}
+
+/// The key the manager keeps the service in.
+fn service_key(name: &str) -> KeyPath {
+    KeyPath::new(
+        Hive::LocalMachine,
+        format!(r"SYSTEM\CurrentControlSet\Services\{name}"),
+    )
 }
 
 /// Writes the `SYSTEM` hive to the disk (see the module's head).
@@ -1177,6 +1404,17 @@ pub fn program_of(command_line: &str, expected: &Path) -> PathBuf {
     split_command_line(command_line, expected).0
 }
 
+/// The program of a command line nobody quoted, told the way Windows tells
+/// it: the shortest beginning of the line that is a file.
+pub fn program_on_disk(command_line: &str) -> Option<PathBuf> {
+    let line = command_line.trim();
+    line.match_indices(' ')
+        .map(|(at, _)| at)
+        .chain([line.len()])
+        .map(|end| PathBuf::from(super::env::expand(&line[..end])))
+        .find(|path| path.is_file())
+}
+
 /// The part of a command line after its program.
 pub fn arguments_of(command_line: &str, expected: &Path) -> String {
     split_command_line(command_line, expected).1.to_string()
@@ -1215,6 +1453,24 @@ mod fake {
     pub struct Service {
         pub config: Config,
         pub state: State,
+        #[serde(default, skip_serializing_if = "is_default")]
+        pub extras: Extras,
+    }
+
+    fn is_default(extras: &Extras) -> bool {
+        *extras == Extras::default()
+    }
+
+    /// The stand-in takes any account, and one with a password only with it.
+    pub fn check_password(config: &Config, password: Option<&Password>) -> Result<()> {
+        if config.has_password() && password.is_none() {
+            return Err(failed(
+                "service_error",
+                &config.name,
+                "needs the password of its account",
+            ));
+        }
+        Ok(())
     }
 
     impl Machine {
@@ -1347,6 +1603,34 @@ mod tests {
     }
 
     #[test]
+    fn accounts_are_told_apart_by_what_they_log_on_with() {
+        for account in [
+            "LocalSystem",
+            r"NT AUTHORITY\LocalService",
+            r"nt authority\networkservice",
+            r"NT SERVICE\App",
+            r"CONTOSO\svc-app$",
+        ] {
+            assert!(!needs_password(account), "{account}");
+        }
+        for account in [r".\operator", r"CONTOSO\svc", "svc@contoso.com"] {
+            assert!(needs_password(account), "{account}");
+        }
+        assert!(same_account("localsystem", r"NT AUTHORITY\SYSTEM"));
+        assert!(same_account(
+            r"NT AUTHORITY\Local Service",
+            r"nt authority\localservice"
+        ));
+        assert!(!same_account(r".\operator", r"CONTOSO\operator"));
+        let computer = std::env::var("COMPUTERNAME").unwrap();
+        assert!(same_account(
+            r".\operator",
+            &format!(r"{computer}\Operator")
+        ));
+        assert_eq!(format!("{:?}", Password::new("secret")), "Password");
+    }
+
+    #[test]
     fn a_program_is_the_same_file_by_whatever_name() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("app.exe");
@@ -1371,6 +1655,9 @@ mod tests {
             store.status("EventLog").unwrap().unwrap().state,
             State::Running
         );
+        let extras = store.extras("EventLog").unwrap();
+        assert!(extras.access.unwrap().starts_with("D:"));
+        assert!(!extras.privileges.is_empty());
         assert_eq!(store.config("TigerSetup-no-such-service").unwrap(), None);
         assert_eq!(Config::deserialize(&config.serialize()).unwrap(), config);
     }
@@ -1383,14 +1670,14 @@ mod tests {
         let path = dir.path().join("services.json");
         let store = Store::File(path.clone());
         let mut config = sample("App", &program);
-        store.create(&config).unwrap();
+        store.create(&config, None).unwrap();
         let never = || false;
         store.start("app", Duration::ZERO, &never).unwrap();
         assert_eq!(store.status("App").unwrap().unwrap().state, State::Running);
         assert_eq!(store.running_dependents("tcpip").unwrap(), ["App"]);
         store.stop("App", Duration::ZERO).unwrap();
         config.start = StartType::Disabled;
-        store.update(&config).unwrap();
+        store.update(&config, None).unwrap();
         assert_eq!(
             store.start("App", Duration::ZERO, &never).unwrap_err().code,
             "service_start_failed"

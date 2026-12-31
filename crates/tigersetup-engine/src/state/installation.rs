@@ -8,6 +8,7 @@ use rusqlite::types::Value;
 use tigersetup_format::identity::Scope;
 use tigersetup_format::metadata::OptionValue;
 
+use crate::resource::service::Before;
 use crate::state::Db;
 use crate::{Error, Result};
 
@@ -506,6 +507,33 @@ pub fn owned_service(db: &Db, name: &str) -> Result<Option<OwnedService>> {
     Ok(owned_services(db)?
         .into_iter()
         .find(|service| service.name.eq_ignore_ascii_case(name)))
+}
+
+/// Records the services an earlier installer is about to take away. One
+/// that is already gone keeps the record an interrupted run made of it.
+pub fn record_legacy_services(db: &Db, services: &[(String, Before)]) -> Result<()> {
+    db.commit_unit(|sql| {
+        for (name, before) in services {
+            sql.execute(
+                "INSERT OR REPLACE INTO legacy_service (name, state) VALUES (?1, ?2)",
+                rusqlite::params![name, before.serialize()],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// The service an earlier installer had and its uninstaller took away.
+pub fn legacy_service(db: &Db, name: &str) -> Result<Option<Before>> {
+    let state: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT state FROM legacy_service WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    state.map(|text| Before::deserialize(&text)).transpose()
 }
 
 /// Every owned resource, read together.

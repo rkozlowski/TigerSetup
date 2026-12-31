@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::{Error, Result};
 
 /// Schema version this engine writes.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 /// The oldest schema the readers understand without a migration: version 2
 /// has every typed table; version 3 only adds nullable columns to it, and
@@ -252,6 +252,7 @@ impl Db {
                 (8, SCHEMA_V8),
                 (9, SCHEMA_V9),
                 (10, SCHEMA_V10),
+                (11, SCHEMA_V11),
             ] {
                 if version < target {
                     self.commit_unit(|txn| {
@@ -586,6 +587,18 @@ CREATE TABLE service (
     name        TEXT PRIMARY KEY COLLATE NOCASE,
     declared    TEXT NOT NULL,
     owned_since TEXT NOT NULL REFERENCES "transaction"(id)
+);
+"#;
+
+/// Schema version 11: the services an earlier installer's uninstaller took
+/// away, as they were (`resource::service::Before`), for the transaction
+/// that registers them again; the commit removes them. The version also
+/// keeps an engine that would not carry the administrator's settings of a
+/// `service` row away from it.
+pub const SCHEMA_V11: &str = r#"
+CREATE TABLE legacy_service (
+    name  TEXT PRIMARY KEY COLLATE NOCASE,
+    state TEXT NOT NULL
 );
 "#;
 

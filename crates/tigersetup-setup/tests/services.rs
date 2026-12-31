@@ -95,6 +95,8 @@ fn package(dir: &Path, version: &str, server: &str, extra: &str) -> PathBuf {
 struct Releases {
     a: PathBuf,
     b: PathBuf,
+    /// Declares what A does.
+    c: PathBuf,
 }
 
 fn releases() -> &'static Releases {
@@ -104,6 +106,14 @@ fn releases() -> &'static Releases {
         Releases {
             a: package(&dir.join("a"), "1.0.0", "server one", ""),
             b: package(&dir.join("b"), "2.0.0", "server two", ""),
+            c: build_package(
+                &dir.join("c"),
+                &manifest("1.0.0", "").replace("1.0.0", "3.0.0"),
+                &[
+                    ("bin/server.exe", b"server three"),
+                    ("bin/worker.exe", b"worker"),
+                ],
+            ),
         }
     })
 }
@@ -258,13 +268,223 @@ fn what_somebody_chose_for_a_service_survives_an_upgrade() {
     let server = service(&machine, SERVER);
     assert_eq!(server["config"]["start"], "manual");
     assert_eq!(server["config"]["account"], ".\\operator");
-    assert_eq!(server["config"]["description"], "Serves 2.0.0");
+    assert_eq!(server["config"]["description"], "edited");
     assert_eq!(server["state"], "running");
     let worker = service(&machine, WORKER);
     assert_eq!(worker["config"]["start"], "disabled");
     assert_eq!(worker["state"], "stopped");
-    // Only the start type is a conflict: B declares another one than A.
-    assert_eq!(codes(&outcome), ["service_setting_preserved"], "{outcome}");
+    // Only the start type and the description are conflicts: B declares
+    // others than A did.
+    assert_eq!(
+        codes(&outcome),
+        ["service_setting_preserved", "service_setting_preserved"],
+        "{outcome}"
+    );
+    let inspected = machine.run(&releases.b, &["inspect"]).json();
+    let settings: Vec<&Value> = inspected["owned"]["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["administrator_settings"])
+        .collect();
+    assert_eq!(
+        settings,
+        [
+            &json!(["account", "start", "description"]),
+            &json!(["start"])
+        ],
+        "{inspected}"
+    );
+}
+
+/// The case nobody sees coming: a version happens to declare what somebody
+/// had chosen, and the next one declares something else again.
+#[test]
+fn a_choice_a_version_happened_to_share_is_still_a_choice() {
+    let releases = releases();
+    let mut machine = machine("services-shared-choice");
+    run_ok(&mut machine, &releases.a, INSTALL);
+    let untouched = machine.run(&releases.a, &["inspect"]).json();
+    for service in untouched["owned"]["services"].as_array().unwrap() {
+        assert_eq!(service["administrator_settings"], json!([]), "{untouched}");
+    }
+    let vault = json!({
+        "state": "running",
+        "config": {
+            "name": "Vault", "display_name": "Vault", "description": "",
+            "command_line": "C:\\Vault\\vault.exe", "account": "LocalSystem",
+            "start": "automatic", "depends_on": [], "preshutdown_ms": 0, "sid_type": 0,
+            "recovery": { "reset_seconds": 0, "reboot_message": "", "command": "", "actions": [] },
+        },
+    });
+    let recovery = json!({
+        "reset_seconds": 60, "reboot_message": "", "command": "", "on_error_exit": true,
+        "actions": [{ "kind": "restart", "delay_ms": 300_000 }],
+    });
+    let mut sample = json!(null);
+    change(&machine, |store| {
+        let services = store["services"].as_array_mut().unwrap();
+        let server = services
+            .iter_mut()
+            .find(|s| s["config"]["name"] == SERVER)
+            .unwrap();
+        server["config"]["start"] = json!("delayed");
+        server["config"]["depends_on"] = json!(["Vault"]);
+        server["config"]["recovery"]["on_error_exit"] = recovery["on_error_exit"].clone();
+        server["config"]["recovery"]["reset_seconds"] = recovery["reset_seconds"].clone();
+        sample = server["config"]["recovery"].clone();
+        services.push(vault);
+    });
+    for installer in [&releases.b, &releases.b, &releases.c] {
+        run_ok(&mut machine, installer, INSTALL);
+        let server = service(&machine, SERVER);
+        assert_eq!(server["config"]["start"], "delayed");
+        assert_eq!(server["config"]["depends_on"], json!(["Vault"]));
+        assert_eq!(server["config"]["recovery"], sample);
+        assert_eq!(server["state"], "running");
+    }
+}
+
+const LEGACY_KEY: &str = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OldServer";
+
+/// An installation another installer made: its service, elsewhere and under
+/// another name, and an uninstaller that takes everything away.
+fn seed_legacy(machine: &Machine, dir: &Path, change_service: impl FnOnce(&mut Value)) {
+    use tigersetup_engine::win::registry::{self, Data, KeyPath};
+    let root = dir.join("Old Server");
+    fs::create_dir_all(&root).unwrap();
+    let program = root.join("server.exe");
+    fs::write(&program, b"old").unwrap();
+    let mut service = json!({
+        "state": "running",
+        "config": {
+            "name": "OldServer", "display_name": "Old", "description": "Old text",
+            // As such installers write it: a space, and no quotes.
+            "command_line": format!("{} run --root D:\\Data", program.display()),
+            "account": "LocalSystem", "start": "manual",
+            "depends_on": ["RemovedToo"], "preshutdown_ms": 180_000, "sid_type": 0,
+            "recovery": { "reset_seconds": 0, "reboot_message": "", "command": "", "actions": [] },
+        },
+        "extras": { "access": "D:(A;;GA;;;BA)", "privileges": [], "environment": null },
+    });
+    change_service(&mut service);
+    change(machine, |store| store["services"] = json!([service]));
+    let empty = dir.join("empty.json");
+    fs::write(&empty, r#"{"services":[],"history":[]}"#).unwrap();
+    let key = KeyPath::parse(LEGACY_KEY).unwrap();
+    let roots = machine.roots();
+    registry::create_key(&roots, &key).unwrap();
+    let command = format!(
+        "\"{}\\System32\\cmd.exe\" /c copy /y {} {} & reg delete HKCU\\{}\\{}\\{} /f",
+        std::env::var("SystemRoot").unwrap(),
+        empty.display(),
+        machine.service_store.display(),
+        machine.registry_prefix,
+        key.hive.as_str(),
+        key.subkey
+    );
+    for (name, value) in [
+        ("QuietUninstallString", command),
+        ("InstallLocation", root.display().to_string()),
+    ] {
+        registry::write_value(&roots, &key, name, &Data::String(value)).unwrap();
+    }
+}
+
+fn migrating() -> &'static PathBuf {
+    static PACKAGE: OnceLock<PathBuf> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let replaces = format!(
+            r#"replaces = {{ name = "OldServer", account = "local-system" }}
+
+[[services]]
+name = "{WORKER}""#
+        );
+        let text = manifest("1.0.0", "")
+            .replace(&format!("\n[[services]]\nname = \"{WORKER}\""), &replaces);
+        let text = format!(
+            "{text}\n[legacy]\ninstaller_type = \"nsis\"\nregistration_key = \"OldServer\"\n"
+        );
+        build_package(
+            &scratch("migrating"),
+            &text,
+            &[
+                ("bin/server.exe", b"server one"),
+                ("bin/worker.exe", b"worker"),
+            ],
+        )
+    })
+}
+
+/// The old installer deletes its service; what somebody made of it is
+/// carried to the new one, what the old installer had given it is not, and
+/// a run that fails in between loses nothing.
+#[test]
+fn a_service_of_another_installer_is_carried_over() {
+    let mut machine = machine("services-legacy");
+    seed_legacy(&machine, &scratch("legacy-old"), |_| {});
+    let failed = machine.run(
+        migrating(),
+        &["install", "--quiet", "--fault", "before_commit:fail"],
+    );
+    assert_eq!(failed.json()["outcome"], "rolled_back", "{}", failed.stdout);
+    assert!(services(&machine).is_empty(), "the old installer's is gone");
+    assert!(!machine.key_exists(LEGACY_KEY));
+
+    let outcome = run_ok(&mut machine, migrating(), INSTALL);
+    let server = service(&machine, SERVER);
+    let program = machine.install_root().join("bin\\server.exe");
+    assert_eq!(
+        server["config"]["command_line"],
+        format!("\"{}\" run --root D:\\Data", program.display())
+    );
+    assert_eq!(server["config"]["start"], "manual");
+    assert_eq!(server["config"]["account"], format!("NT SERVICE\\{SERVER}"));
+    assert_eq!(server["config"]["display_name"], "Test server");
+    assert_eq!(server["config"]["depends_on"], json!([]));
+    assert_ne!(server["config"]["recovery"]["actions"], json!([]));
+    assert_eq!(server["extras"]["access"], "D:(A;;GA;;;BA)");
+    assert_eq!(server["state"], "running");
+    assert_eq!(
+        codes(&outcome),
+        ["service_setting_preserved", "service_setting_preserved"],
+        "{outcome}"
+    );
+    // Taken over once: a service somebody deletes later is a new one.
+    change(&machine, |store| {
+        store["services"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["config"]["name"] != SERVER);
+    });
+    run_ok(&mut machine, migrating(), &["repair", "--quiet"]);
+    assert_eq!(service(&machine, SERVER)["config"]["start"], "automatic");
+}
+
+/// Whatever would keep the product from taking the service over is found
+/// while the old installation is still whole.
+#[test]
+fn a_service_that_cannot_be_carried_over_stops_the_run_before_the_old_uninstaller() {
+    for (name, code, seed) in [
+        (
+            "account",
+            "service_credentials_required",
+            (|service| service["config"]["account"] = json!("CONTOSO\\sql")) as fn(&mut Value),
+        ),
+        ("stranger", "service_name_in_use", |service| {
+            service["config"]["command_line"] = json!("C:\\Other\\server.exe run")
+        }),
+    ] {
+        let mut machine = machine(&format!("services-legacy-{name}"));
+        seed_legacy(&machine, &scratch(&format!("legacy-{name}")), seed);
+        let before = services(&machine);
+        let run = machine.run(migrating(), INSTALL);
+        assert_ne!(run.exit_code, Some(0), "{}", run.stdout);
+        assert_eq!(run.json()["code"], code, "{}", run.stdout);
+        assert_eq!(services(&machine), before);
+        assert!(machine.key_exists(LEGACY_KEY), "nothing was uninstalled");
+        assert!(!machine.install_root().exists());
+    }
 }
 
 /// An installer that registered the service by a script left no record of
@@ -292,7 +512,8 @@ fn a_service_a_script_registered_is_adopted_with_its_settings() {
                 "account": "NT AUTHORITY\\LocalService", "start": "automatic",
                 "depends_on": [], "preshutdown_ms": 10000, "sid_type": 0,
                 "recovery": {
-        "reset_seconds": 0, "reboot_message": "", "command": "", "actions": [] },
+        "reset_seconds": 0, "reboot_message": "", "command": "", "actions": [],
+                    "on_error_exit": false },
             },
         }]);
     });
@@ -331,7 +552,8 @@ fn a_strangers_service_is_never_touched() {
             "account": "LocalSystem", "start": "automatic",
             "depends_on": [], "preshutdown_ms": 10000, "sid_type": 0,
             "recovery": {
-    "reset_seconds": 0, "reboot_message": "", "command": "", "actions": [] },
+    "reset_seconds": 0, "reboot_message": "", "command": "", "actions": [],
+                    "on_error_exit": false },
         },
     });
     change(&machine, |store| {

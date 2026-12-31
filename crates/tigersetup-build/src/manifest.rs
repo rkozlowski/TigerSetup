@@ -722,6 +722,28 @@ pub struct ServiceEntry {
     /// How long a stop may go without progress; defaults to 300.
     pub stop_timeout_seconds: Option<u32>,
     pub when: Option<PredicateDecl>,
+    /// The last restart repeats for as long as the service fails.
+    #[serde(default)]
+    pub keep_restarting: bool,
+    /// Restart also after a stop that reported an error.
+    #[serde(default)]
+    pub restart_on_error_exit: bool,
+    /// The arguments are written whatever an administrator set.
+    #[serde(default)]
+    pub arguments_required: bool,
+    /// What the installer the product had before registered.
+    pub replaces: Option<ReplacedServiceEntry>,
+}
+
+/// A service an earlier installer registered, and what it gave it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacedServiceEntry {
+    /// Defaults to the service's own name.
+    pub name: Option<String>,
+    pub account: Option<String>,
+    pub start: Option<String>,
+    pub arguments: Option<Vec<String>>,
 }
 
 /// The account a manifest word names.
@@ -1680,6 +1702,18 @@ impl Manifest {
                     service.start.as_deref().unwrap_or_default()
                 )));
             }
+            if let Some(replaced) = &service.replaces {
+                let account = replaced.account.as_deref();
+                let start = replaced.start.as_deref();
+                if account.is_some() && service_account(account).is_none()
+                    || start.is_some() && service_start(start).is_none()
+                {
+                    return Err(invalid(format!(
+                        "service {}: replaces names an account or a start type that is not one",
+                        service.name
+                    )));
+                }
+            }
             if self.scopes().contains(&Scope::User) {
                 return Err(invalid(format!(
                     "service {}: a service belongs to the machine, so install.scopes must be [\"machine\"]",
@@ -1739,9 +1773,9 @@ impl Manifest {
             validate_relative_path(&install_relative(icon)?)?;
         }
         if let Some(legacy) = &self.legacy {
-            if legacy.installer_type != "inno" {
+            if !matches!(legacy.installer_type.as_str(), "inno" | "nsis") {
                 return Err(invalid(format!(
-                    "legacy.installer_type {:?} is not supported; inno is",
+                    "legacy.installer_type {:?} is not supported; inno and nsis are",
                     legacy.installer_type
                 )));
             }
@@ -2613,7 +2647,7 @@ logo = \"x\"
         let undeclared_option = FULL.replace("option = \"path\"", "option = \"nope\"");
         let manifest: Manifest = toml::from_str(&undeclared_option).unwrap();
         assert!(manifest.validate().is_err());
-        let bad_legacy = FULL.replace("installer_type = \"inno\"", "installer_type = \"nsis\"");
+        let bad_legacy = FULL.replace("installer_type = \"inno\"", "installer_type = \"msi\"");
         let manifest: Manifest = toml::from_str(&bad_legacy).unwrap();
         assert!(manifest.validate().is_err());
         let both_sources = FULL.replace(

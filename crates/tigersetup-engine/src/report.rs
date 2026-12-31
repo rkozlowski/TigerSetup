@@ -690,6 +690,9 @@ pub struct ServiceInfo {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_line: Option<String>,
+    /// The settings that are not what the package gave the service: an
+    /// upgrade leaves them alone.
+    pub administrator_settings: Vec<&'static str>,
 }
 
 /// One owned PowerShell completion block: the profile, the block's marker

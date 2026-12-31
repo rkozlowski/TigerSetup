@@ -465,7 +465,7 @@ message Registration {
 // The footprint of the installer technology the product migrates from
 // (TigerSetup-Design.md §5.12). Migration is uninstall-first.
 message Legacy {
-  // "inno" is the first supported type.
+  // "inno" or "nsis".
   string installer_type = 1;
   // The Add/Remove Programs key the legacy installer wrote.
   string registration_key = 2;
@@ -744,6 +744,30 @@ message Service {
   uint32 start_timeout_seconds = 13;
   uint32 stop_timeout_seconds = 14;
   Predicate when = 15;
+  // The last restart repeats, instead of nothing after it.
+  bool keep_restarting = 16;
+  // A stop that reports an error is a failure too, not only a crash.
+  bool restart_on_error_exit = 17;
+  // The arguments are a requirement: written whatever an administrator set.
+  bool arguments_required = 18;
+  // What the installer the product had before registered.
+  ReplacedService replaces = 19;
+}
+
+// The service an earlier installer of the product registered: the name it
+// had, and what that installer gave it, so that only a real choice is kept.
+message ReplacedService {
+  // Empty means the service's own name.
+  string name = 1;
+  // UNSPECIFIED means not known.
+  ServiceAccount account = 2;
+  ServiceStart start = 3;
+  // Absent means not known.
+  ReplacedArguments arguments = 4;
+}
+
+message ReplacedArguments {
+  repeated string values = 1;
 }
 
 // Where in a run a custom action executes (TigerSetup-Design.md §5.14).

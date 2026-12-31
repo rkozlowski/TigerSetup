@@ -52,6 +52,52 @@ fn failed(what: &str, path: &Path, code: u32) -> Error {
     )
 }
 
+/// Calls `use_it` with the security descriptor `sddl` describes, and returns
+/// what it returns, or the Windows error the text ends in.
+pub(crate) fn with_descriptor(sddl: &str, use_it: impl FnOnce(PSECURITY_DESCRIPTOR) -> u32) -> u32 {
+    let text: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: NUL-terminated text and a pointer to fill, freed below.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return windows_sys::Win32::Foundation::GetLastError();
+        }
+        let code = use_it(descriptor);
+        LocalFree(descriptor as *mut _);
+        code
+    }
+}
+
+/// The DACL of a security descriptor as SDDL, or the Windows error.
+pub(crate) fn dacl_text(descriptor: PSECURITY_DESCRIPTOR) -> std::result::Result<String, u32> {
+    let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+    let mut length: u32 = 0;
+    // SAFETY: a valid descriptor and pointers to fill; the text is freed
+    // once it is copied.
+    unsafe {
+        if ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            &mut length,
+        ) == 0
+        {
+            return Err(windows_sys::Win32::Foundation::GetLastError());
+        }
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, length as usize));
+        LocalFree(text as *mut _);
+        // The length counts the terminator.
+        Ok(out.trim_end_matches('\0').to_string())
+    }
+}
+
 /// Replaces the object's DACL with the one `sddl` describes — a
 /// `D:(A;...)...` string — and stops inheritance, so that the entries are
 /// exactly the ones named and nothing is added by the parent directory's

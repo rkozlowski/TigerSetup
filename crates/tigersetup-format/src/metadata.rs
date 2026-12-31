@@ -18,8 +18,8 @@ pub use generated::{
     FileAssociation, FileBatch, FirewallAction, FirewallDirection, FirewallProtocol, FirewallRule,
     Install, InstallOption, Launch, Legacy, Metadata, OptionChoice, OptionKind, Package, PathEntry,
     PayloadEntry, Predicate, Quiescence, Registration, RegistryKind, RegistryRoot, RegistryValue,
-    Role, Scope as ScopeTag, Service, ServiceAccount, ServiceStart, ShellCompletion, Shortcut,
-    ShortcutLocation, UrlProtocol,
+    ReplacedArguments, ReplacedService, Role, Scope as ScopeTag, Service, ServiceAccount,
+    ServiceStart, ShellCompletion, Shortcut, ShortcutLocation, UrlProtocol,
 };
 
 /// Whether a command name may be completed: what a person types at a prompt
@@ -1233,6 +1233,27 @@ impl Metadata {
                     service.name
                 )));
             }
+            // A dependency the options can leave out would be one Windows
+            // does not find.
+            if let Some(other) = service.depends_on.iter().find_map(|name| {
+                self.services
+                    .iter()
+                    .find(|other| other.name.eq_ignore_ascii_case(name))
+                    .filter(|other| other.when.is_some() && other.when != service.when)
+            }) {
+                return Err(invalid(format!(
+                    "service {} depends on {}, which is installed under another condition",
+                    service.name, other.name
+                )));
+            }
+            for name in service.replaces.iter().map(|r| r.name.as_str()) {
+                if named(name).is_some_and(|other| other != index) {
+                    return Err(invalid(format!(
+                        "service {} replaces {name}, which the package declares itself",
+                        service.name
+                    )));
+                }
+            }
             // Declaration order is start order, so a service the package
             // depends on itself comes first.
             if let Some(late) = service
@@ -1312,7 +1333,7 @@ impl Metadata {
             }
         }
         if let Some(legacy) = &self.legacy {
-            if legacy.installer_type != "inno" {
+            if !matches!(legacy.installer_type.as_str(), "inno" | "nsis") {
                 return Err(invalid(format!(
                     "legacy installer type {:?} is not supported",
                     legacy.installer_type
@@ -1799,6 +1820,25 @@ fn validate_service(service: &Service) -> Result<(), FormatError> {
         || service.restart_after_seconds.iter().any(|s| *s > day)
     {
         return Err(invalid("a time is zero or longer than a day"));
+    }
+    if service.restart_after_seconds.is_empty()
+        && (service.keep_restarting || service.restart_on_error_exit)
+    {
+        return Err(invalid(
+            "keep_restarting and restart_on_error_exit need restart_after_seconds",
+        ));
+    }
+    if let Some(replaced) = &service.replaces {
+        if !replaced.name.is_empty() && !is_service_name(&replaced.name) {
+            return Err(invalid("replaces names something that is not a service"));
+        }
+        if replaced.name.is_empty()
+            && replaced.account() == ServiceAccount::Unspecified
+            && replaced.start() == ServiceStart::Unspecified
+            && replaced.arguments.is_none()
+        {
+            return Err(invalid("replaces says nothing"));
+        }
     }
     Ok(())
 }

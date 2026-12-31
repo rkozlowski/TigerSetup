@@ -357,6 +357,18 @@ fn firewall_rules_json(metadata: &Metadata) -> Vec<Value> {
 }
 
 fn services_json(metadata: &Metadata) -> Vec<Value> {
+    let account = |account: ServiceAccount| match account {
+        ServiceAccount::LocalService => "local-service",
+        ServiceAccount::NetworkService => "network-service",
+        ServiceAccount::LocalSystem => "local-system",
+        _ => "virtual",
+    };
+    let start = |start: ServiceStart| match start {
+        ServiceStart::Delayed => "delayed",
+        ServiceStart::Manual => "manual",
+        ServiceStart::Disabled => "disabled",
+        _ => "automatic",
+    };
     metadata
         .services
         .iter()
@@ -364,18 +376,8 @@ fn services_json(metadata: &Metadata) -> Vec<Value> {
             json!({
                 "name": s.name, "display_name": s.display_name, "description": s.description,
                 "program": s.program, "arguments": s.arguments,
-                "account": match s.account() {
-                    ServiceAccount::LocalService => "local-service",
-                    ServiceAccount::NetworkService => "network-service",
-                    ServiceAccount::LocalSystem => "local-system",
-                    _ => "virtual",
-                },
-                "start": match s.start() {
-                    ServiceStart::Delayed => "delayed",
-                    ServiceStart::Manual => "manual",
-                    ServiceStart::Disabled => "disabled",
-                    _ => "automatic",
-                },
+                "account": account(s.account()),
+                "start": start(s.start()),
                 "depends_on": s.depends_on,
                 "preshutdown_timeout_seconds": s.preshutdown_timeout_seconds,
                 "restart_after_seconds": s.restart_after_seconds,
@@ -383,6 +385,15 @@ fn services_json(metadata: &Metadata) -> Vec<Value> {
                 "start_on_install": s.start_on_install,
                 "start_timeout_seconds": s.start_timeout_seconds,
                 "stop_timeout_seconds": s.stop_timeout_seconds,
+                "keep_restarting": s.keep_restarting,
+                "restart_on_error_exit": s.restart_on_error_exit,
+                "arguments_required": s.arguments_required,
+                "replaces": s.replaces.as_ref().map(|r| json!({
+                    "name": if r.name.is_empty() { &s.name } else { &r.name },
+                    "account": (r.account() != ServiceAccount::Unspecified).then(|| account(r.account())),
+                    "start": (r.start() != ServiceStart::Unspecified).then(|| start(r.start())),
+                    "arguments": r.arguments.as_ref().map(|a| &a.values),
+                })),
                 "when": predicate_json(s.when.as_ref(), ""),
             })
         })

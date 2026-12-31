@@ -1373,6 +1373,14 @@ fn reconcile_services(input: &Reconcile<'_>, services_at: usize, plan: &mut Plan
             OpKind::InstallFile | OpKind::RemoveFile | OpKind::RunAction
         )
     });
+    let mut kept: Vec<PlannedOperation> = Vec::new();
+    let gone = |name: &str| {
+        input.services.is_missing(name)
+            || owned.iter().any(|last| {
+                last.config.name.eq_ignore_ascii_case(name)
+                    && !desired.iter().any(|spec| same(spec, last))
+            })
+    };
     for spec in desired {
         let last = owned.iter().find(|last| same(last, spec));
         // One a recovery could not start again is started by this run.
@@ -1393,7 +1401,12 @@ fn reconcile_services(input: &Reconcile<'_>, services_at: usize, plan: &mut Plan
                     Some(last) if last.is_ours(&current) => &last.program,
                     _ => return Err(Spec::name_in_use(&current)),
                 };
-                undisturbed &= service::merged(spec, last, Some(&current)).0 == current;
+                let merge = service::merged(spec, last, Some(&current), &gone);
+                undisturbed &= merge.resolved.config == current;
+                kept.push(PlannedOperation {
+                    restore_data: Some(merge.resolved.serialize()),
+                    ..PlannedOperation::service(OpKind::KeepService, spec)
+                });
                 held.push(Spec {
                     program: program.clone(),
                     ..spec.clone()
@@ -1420,35 +1433,13 @@ fn reconcile_services(input: &Reconcile<'_>, services_at: usize, plan: &mut Plan
         }
     }
     if undisturbed {
-        plan.operations.extend(
-            desired
-                .iter()
-                .map(|spec| PlannedOperation::service(OpKind::KeepService, spec)),
-        );
+        plan.operations.extend(kept);
         return Ok(());
     }
-    for spec in &held {
-        let others: Vec<String> = input
-            .services
-            .running_dependents(&spec.config.name)?
-            .into_iter()
-            .filter(|name| {
-                !held
-                    .iter()
-                    .any(|spec| spec.config.name.eq_ignore_ascii_case(name))
-            })
-            .collect();
-        if !others.is_empty() {
-            return Err(Error::new(
-                "service_dependents_running",
-                format!(
-                    "service {} has to be stopped, and these running services depend on it: {}",
-                    spec.config.name,
-                    others.join(", ")
-                ),
-            ));
-        }
-    }
+    service::check_dependents(
+        input.services,
+        held.iter().map(|spec| spec.config.name.as_str()),
+    )?;
     plan.counts.resource_operations += desired.len() + dropped.len();
     plan.operations.splice(
         services_at..services_at,

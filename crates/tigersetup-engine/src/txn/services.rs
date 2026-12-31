@@ -5,17 +5,20 @@
 //! one that releases it. The hold's undo record is the service's whole
 //! configuration and whether it ran, so a crash at any later point — a
 //! power cut included — knows what the service has to come back to. While
-//! it is held Windows starts it neither at boot nor after a failure; an
-//! action of the package may, so the walk stops every held service again
-//! before the first operation that touches the product's files, and a
-//! rollback does the same before it puts anything back.
+//! it is held Windows does not start it at boot; an action of the package
+//! may start it, so the walk stops every held service again before the
+//! first operation that touches the product's files, and disables it until
+//! those are in place: that alone also stops a restart Windows had already
+//! queued. A rollback does the same before it puts anything back.
 
 use crate::report::Finding;
-use crate::resource::service::{Before, Spec, VALUE_KIND, counts_as_running, held, merged};
+use crate::resource::service::{
+    Before, Resolved, Spec, VALUE_KIND, counts_as_running, held, merged,
+};
 use crate::state::installation;
 use crate::state::journal::{self, Applied, OpKind, OpState, OperationRow, Undo};
 use crate::txn::executor::Executor;
-use crate::win::service::{Config, StartType};
+use crate::win::service::{Config, Extras, StartType};
 use crate::{Error, Result};
 
 /// `value_name` of a hold whose service has to run afterwards although it
@@ -46,11 +49,14 @@ fn previous_config(op: &OperationRow) -> Result<Option<Config>> {
 }
 
 fn target_of(op: &OperationRow) -> Result<Config> {
-    Config::deserialize(
-        op.restore_data
-            .as_deref()
-            .ok_or_else(|| no_record(op, "resolved service configuration"))?,
-    )
+    let text = op
+        .restore_data
+        .as_deref()
+        .ok_or_else(|| no_record(op, "resolved service configuration"))?;
+    // An engine before 0.19 recorded the configuration alone.
+    Resolved::deserialize(text)
+        .map(|resolved| resolved.config)
+        .or_else(|_| Config::deserialize(text))
 }
 
 impl Executor<'_, '_> {
@@ -95,6 +101,25 @@ impl Executor<'_, '_> {
             .is_some_and(|(before, _)| before.config.command_line == config.command_line))
     }
 
+    /// The services this transaction deletes.
+    fn services_going(&self) -> Result<Vec<String>> {
+        Ok(journal::operations(self.db, &self.txn.id)?
+            .into_iter()
+            .filter(|op| op.kind == OpKind::DeleteService)
+            .map(|op| op.target)
+            .collect())
+    }
+
+    /// The service of an earlier installer that a new one continues. Only a
+    /// service this transaction registers does: one the installation owned
+    /// and somebody deleted since has nothing to do with it.
+    fn taken_over(&self, op: &OperationRow) -> Result<Option<Before>> {
+        if installation::owned_service(self.db, &op.target)?.is_some() {
+            return Ok(None);
+        }
+        installation::legacy_service(self.db, &op.target)
+    }
+
     pub(crate) fn prepare_service(&mut self, op: &mut OperationRow) -> Result<Undo> {
         let spec = self.spec_of(op)?;
         let current = self.services.config(&op.target)?;
@@ -114,6 +139,7 @@ impl Executor<'_, '_> {
                         Before {
                             config,
                             running: state.is_some_and(counts_as_running),
+                            extras: Extras::default(),
                         }
                         .serialize(),
                     )
@@ -130,30 +156,42 @@ impl Executor<'_, '_> {
                 {
                     return Err(Spec::name_in_use(config));
                 }
-                // The start type the hold took away is still the service's
-                // own; everything else is what it has now, an action's
+                // The start type and the recovery the hold took away are still
+                // the service's own; everything else is what it has now, an action's
                 // changes included.
                 let chosen = match (&current, self.held_service(&op.target)?) {
                     (Some(config), Some((before, _))) => Some(Config {
                         start: before.config.start,
+                        recovery: before.config.recovery,
                         ..config.clone()
                     }),
-                    _ => current.clone(),
+                    _ => match &current {
+                        Some(config) => Some(config.clone()),
+                        None => self.taken_over(op)?.map(|before| before.config),
+                    },
                 };
-                let (target, preserved) = merged(&spec, last.as_ref(), chosen.as_ref());
-                for setting in preserved {
-                    self.reporter.event(
-                        "service_setting_preserved",
-                        format!("{} {setting}", op.target),
-                    );
-                    self.findings.push(Finding {
-                        code: "service_setting_preserved",
-                        path: Some(op.target.clone()),
-                        detail: Some(setting.to_string()),
-                    });
+                let going = self.services_going()?;
+                let gone = |name: &str| {
+                    going.iter().any(|other| other.eq_ignore_ascii_case(name))
+                        || self.services.is_missing(name)
+                };
+                let merge = merged(&spec, last.as_ref(), chosen.as_ref(), &gone);
+                for (code, settings) in [
+                    ("service_setting_preserved", &merge.preserved),
+                    ("service_setting_reset", &merge.reset),
+                ] {
+                    for setting in settings {
+                        self.reporter
+                            .event(code, format!("{} {}", op.target, setting.as_str()));
+                        self.findings.push(Finding {
+                            code,
+                            path: Some(op.target.clone()),
+                            detail: Some(setting.as_str().to_string()),
+                        });
+                    }
                 }
                 op.restore_kind = Some(VALUE_KIND.to_string());
-                op.restore_data = Some(target.serialize());
+                op.restore_data = Some(merge.resolved.serialize());
                 Undo {
                     restore_kind: op.restore_kind.clone(),
                     restore_data: op.restore_data.clone(),
@@ -164,7 +202,16 @@ impl Executor<'_, '_> {
             }
             _ => match current {
                 Some(config) if spec.is_ours(&config) || self.is_held(&op.target, &config)? => {
-                    record(config.serialize())
+                    record(match op.kind {
+                        // Registering it again would lose the rest.
+                        OpKind::DeleteService => Before {
+                            running: false,
+                            extras: self.services.extras(&op.target)?,
+                            config,
+                        }
+                        .serialize(),
+                        _ => config.serialize(),
+                    })
                 }
                 _ => Undo::default(),
             },
@@ -178,7 +225,7 @@ impl Executor<'_, '_> {
             OpKind::HoldService => {
                 if let Some(before) = before_of(op)? {
                     self.services
-                        .update(&held(&before.config, before.running))?;
+                        .update(&held(&before.config, before.running), None)?;
                     self.stop_service(name, &spec)?;
                     // One that was stopped already may have stopped only now.
                     spec.wait_for_program();
@@ -193,9 +240,12 @@ impl Executor<'_, '_> {
                     // An action may have started it: a configuration counts
                     // from the next start.
                     self.stop_service(name, &spec)?;
-                    self.services.update(&target)?;
+                    self.services.update(&target, None)?;
                 } else {
                     self.create_service(&target)?;
+                    if let Some(before) = self.taken_over(op)? {
+                        self.services.restore_extras(name, &before.extras)?;
+                    }
                 }
                 Ok(Applied::none())
             }
@@ -207,8 +257,12 @@ impl Executor<'_, '_> {
                 let start = match self.held_service(name)? {
                     Some((_, runs)) => runs,
                     None => {
+                        let wanted = match self.taken_over(op)? {
+                            Some(before) => before.running,
+                            None => spec.start_on_install,
+                        };
                         set.previous_existed != Some(true)
-                            && spec.start_on_install
+                            && wanted
                             && target.start != StartType::Disabled
                     }
                 };
@@ -226,11 +280,14 @@ impl Executor<'_, '_> {
                 // the hold took away is given: an action may have changed
                 // the rest in the meantime.
                 if let Some(current) = self.services.config(name)? {
-                    self.services.update(&Config {
-                        start: target.start,
-                        recovery: target.recovery,
-                        ..current
-                    })?;
+                    self.services.update(
+                        &Config {
+                            start: target.start,
+                            recovery: target.recovery,
+                            ..current
+                        },
+                        None,
+                    )?;
                 }
                 Ok(Applied::none())
             }
@@ -254,7 +311,7 @@ impl Executor<'_, '_> {
             self.reporter
                 .event("service_waited_for", config.name.clone());
         }
-        self.services.create(config)
+        self.services.create(config, None)
     }
 
     fn delete_service(&mut self, name: &str) -> Result<Option<&'static str>> {
@@ -282,14 +339,38 @@ impl Executor<'_, '_> {
         Ok(())
     }
 
+    fn disable(&self, current: &Config) -> Result<()> {
+        self.services.update(
+            &Config {
+                start: StartType::Disabled,
+                ..current.clone()
+            },
+            None,
+        )
+    }
+
     /// Stops again whatever an action started, before the walk touches the
-    /// product's files.
+    /// product's files, and disables every held service: a restart Windows
+    /// has already queued after a failure cannot be cancelled, and only a
+    /// disabled service is not restarted. One that has its new
+    /// configuration already — in a walk that a restart resumes — stays
+    /// startable, because it is started next.
     pub(crate) fn stop_held_services(&mut self) -> Result<()> {
-        for op in journal::operations(self.db, &self.txn.id)? {
-            if op.kind == OpKind::HoldService && before_of(&op)?.is_some() {
-                let spec = self.spec_of(&op)?;
-                self.stop_service(&op.target, &spec)?;
+        let operations = journal::operations(self.db, &self.txn.id)?;
+        for op in &operations {
+            if op.kind != OpKind::HoldService || before_of(op)?.is_none() {
+                continue;
             }
+            let spec = self.spec_of(op)?;
+            let is_set = operations.iter().any(|set| {
+                set.kind == OpKind::SetService
+                    && set.target.eq_ignore_ascii_case(&op.target)
+                    && set.state == OpState::Applied
+            });
+            if !is_set && let Some(current) = self.services.config(&op.target)? {
+                self.disable(&current)?;
+            }
+            self.stop_service(&op.target, &spec)?;
         }
         Ok(())
     }
@@ -304,8 +385,12 @@ impl Executor<'_, '_> {
                 && !matches!(op.state, OpState::Planned | OpState::RolledBack)
         }) {
             let spec = self.spec_of(op)?;
+            let holds = op.kind == OpKind::HoldService && before_of(op)?.is_some();
             let stopped = match self.services.config(&op.target) {
-                Ok(Some(config)) if spec.is_ours(&config) => self.stop_service(&op.target, &spec),
+                Ok(Some(config)) if spec.is_ours(&config) => {
+                    if holds { self.disable(&config) } else { Ok(()) }
+                        .and_then(|()| self.stop_service(&op.target, &spec))
+                }
                 Ok(_) => Ok(()),
                 Err(err) => Err(err),
             };
@@ -325,7 +410,7 @@ impl Executor<'_, '_> {
                     return Ok(());
                 };
                 let runs = before.running || op.value_name.as_deref() == Some(SHOULD_RUN);
-                if !self.restore_service(&held(&before.config, runs))? {
+                if !self.restore_service(&held(&before.config, runs), Some(&before.extras))? {
                     return Ok(());
                 }
                 if runs && let Err(err) = self.services.start(name, spec.start_timeout(), &|| false)
@@ -338,10 +423,10 @@ impl Executor<'_, '_> {
                         detail: Some(err.message),
                     });
                 }
-                self.services.update(&before.config)
+                self.services.update(&before.config, None)
             }
             OpKind::SetService => match previous_config(op)? {
-                Some(previous) => self.restore_service(&previous).map(|_| ()),
+                Some(previous) => self.restore_service(&previous, None).map(|_| ()),
                 None => {
                     if let Some(config) = self.services.config(name)?
                         && spec.is_ours(&config)
@@ -351,8 +436,28 @@ impl Executor<'_, '_> {
                     Ok(())
                 }
             },
+            OpKind::DeleteService => match (previous_config(op), before_of(op)) {
+                (_, Ok(Some(before))) => self
+                    .restore_service(&before.config, Some(&before.extras))
+                    .map(|_| ()),
+                // An engine before 0.19 recorded the configuration alone.
+                (previous, _) => match previous? {
+                    Some(previous) => self.restore_service(&previous, None).map(|_| ()),
+                    None => Ok(()),
+                },
+            },
             _ => match previous_config(op)? {
-                Some(previous) => self.restore_service(&previous).map(|_| ()),
+                // The product's files are not back yet.
+                Some(previous) if self.held_service(name)?.is_some() => self
+                    .restore_service(
+                        &Config {
+                            start: StartType::Disabled,
+                            ..previous
+                        },
+                        None,
+                    )
+                    .map(|_| ()),
+                Some(previous) => self.restore_service(&previous, None).map(|_| ()),
                 None => Ok(()),
             },
         }
@@ -362,14 +467,17 @@ impl Executor<'_, '_> {
     /// is gone. `false` when it could not be registered: an account's
     /// password is not something Windows gives out, so a service under a
     /// person's account is theirs to register again.
-    fn restore_service(&mut self, config: &Config) -> Result<bool> {
+    fn restore_service(&mut self, config: &Config, extras: Option<&Extras>) -> Result<bool> {
         if self.services.config(&config.name)?.is_some() {
-            self.services.update(config)?;
+            self.services.update(config, None)?;
             return Ok(true);
         }
         match self.create_service(config) {
             Ok(()) => {
                 self.note_named("service_recreated", config.name.clone());
+                if let Some(extras) = extras {
+                    self.services.restore_extras(&config.name, extras)?;
+                }
                 Ok(true)
             }
             Err(err) => {

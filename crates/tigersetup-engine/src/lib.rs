@@ -950,22 +950,52 @@ pub fn install(package: &Package, options: &RunOptions, sink: &mut dyn EventSink
             // uninstaller, once, before the product transaction and outside
             // it: a migration that fails leaves the machine exactly as it
             // was.
-            let legacy = legacy::migrate(
-                package.metadata().legacy.as_ref(),
-                &scope::locations(options.scope),
-                &winreg::Roots::from_env(),
-                reporter,
-            )?;
-
-            let db = match opened.take() {
-                Some(db) => db,
-                None => {
+            //
+            // Its services go with it, so what somebody made of them is
+            // recorded first, durably, and whatever would keep this product
+            // from taking them over stops the run while they are there.
+            let locations = scope::locations(options.scope);
+            let registry_roots = winreg::Roots::from_env();
+            let declared_legacy = package.metadata().legacy.as_ref();
+            let open = |opened: &mut Option<Db>, reporter: &mut Reporter<'_>| {
+                if opened.is_none() {
                     prepare_state_directory(roots, options, reporter)?;
                     let db = Db::open_rw(&roots.state_db)?;
                     check_state_identity(&db, package, options)?;
                     dependency::record_events(&db, &phase)?;
-                    db
+                    *opened = Some(db);
                 }
+                Ok::<_, Error>(())
+            };
+            if !package.metadata().services.is_empty()
+                && let Some(location) = legacy::find(declared_legacy, &locations, &registry_roots)?
+            {
+                open(&mut opened, reporter)?;
+                if let Some(db) = &opened {
+                    let root = match installation::read(db)? {
+                        Some(row) => PathBuf::from(row.install_root),
+                        None => roots.install_root.clone(),
+                    };
+                    let desired =
+                        resource::service::desired(package.metadata(), &effective, &root)?;
+                    let services = resource::service::before_legacy(
+                        &win::service::Store::from_env(),
+                        &desired,
+                        location.as_deref(),
+                    )?;
+                    installation::record_legacy_services(db, &services)?;
+                    for (name, before) in &services {
+                        reporter.event(
+                            "legacy_service_recorded",
+                            format!("{name} running={}", before.running),
+                        );
+                    }
+                }
+            }
+            let legacy = legacy::migrate(declared_legacy, &locations, &registry_roots, reporter)?;
+            open(&mut opened, reporter)?;
+            let Some(db) = opened.take() else {
+                return Err(Error::new("state_unavailable", "no state database"));
             };
 
             // Install, reinstall and upgrade are one reconciliation of the
@@ -1392,9 +1422,18 @@ fn run_installing_transaction(
 fn service_info(record: &installation::OwnedService) -> Result<report::ServiceInfo> {
     let services = win::service::Store::from_env();
     let config = services.config(&record.name)?;
+    let spec = resource::service::Spec::deserialize(&record.declared)?;
+    let merge = resource::service::merged(&spec, Some(&spec), config.as_ref(), &|_| false);
     Ok(report::ServiceInfo {
         name: record.name.clone(),
-        program: resource::service::Spec::deserialize(&record.declared)?.program,
+        program: spec.program,
+        administrator_settings: merge
+            .resolved
+            .kept
+            .keys()
+            .chain(&merge.reset)
+            .map(|setting| setting.as_str())
+            .collect(),
         state: services.status(&record.name)?.map(|s| s.state.as_str()),
         start: config.as_ref().map(|c| c.start.as_str()),
         account: config.as_ref().map(|c| c.account.clone()),

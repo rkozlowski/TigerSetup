@@ -116,7 +116,9 @@ the computer, for that product only:
 - **Windows services.** When a product ships a Windows service, the state
   database records that service's configuration, and what it was before the
   installation, so that it can be restored: its program and arguments, its
-  start and recovery settings, and the name of the account it runs under. An
+  start and recovery settings, the name of the account it runs under, and,
+  where the service is removed or taken over from another installer, its
+  access rules and environment variables. An
   account somebody chose for it on the computer is kept, and TigerSetup never
   reads or records an account's password.
 

@@ -52,6 +52,7 @@ pub const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 fn quiet_switches(installer_type: &str) -> &'static [&'static str] {
     match installer_type {
         "inno" => &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+        "nsis" => &["/S"],
         _ => &[],
     }
 }
@@ -156,6 +157,31 @@ fn split_arguments(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether the legacy installation is on this machine: where it is, as far
+/// as it can be told, which is the location it registered or the folder of
+/// its uninstaller.
+pub fn find(
+    legacy: Option<&Legacy>,
+    locations: &Locations,
+    roots: &Roots,
+) -> Result<Option<Option<PathBuf>>> {
+    let Some(legacy) = legacy else {
+        return Ok(None);
+    };
+    let Some(key) = registered(legacy, locations, roots) else {
+        return Ok(None);
+    };
+    let uninstaller = command(roots, &key, &legacy.installer_type)?
+        .and_then(|(program, _)| Path::new(&program).parent().map(Path::to_path_buf));
+    Ok(Some(install_location(roots, &key).or(uninstaller)))
+}
+
+fn registered(legacy: &Legacy, locations: &Locations, roots: &Roots) -> Option<KeyPath> {
+    candidate_keys(locations, &legacy.registration_key)
+        .into_iter()
+        .find(|key| winreg::key_exists(roots, key).unwrap_or(false))
+}
+
 /// Runs the migration for a package that declares one. Returns what
 /// happened, or `None` when the package declares no legacy installation or
 /// this machine holds none.
@@ -179,10 +205,7 @@ pub fn migrate_within(
     let Some(legacy) = legacy else {
         return Ok(None);
     };
-    let Some(key) = candidate_keys(locations, &legacy.registration_key)
-        .into_iter()
-        .find(|key| winreg::key_exists(roots, key).unwrap_or(false))
-    else {
+    let Some(key) = registered(legacy, locations, roots) else {
         return Ok(None);
     };
     reporter.event("legacy_found", key.to_string());
@@ -354,6 +377,7 @@ mod tests {
             quiet_switches("inno"),
             ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
         );
+        assert_eq!(quiet_switches("nsis"), ["/S"]);
         assert!(quiet_switches("something-else").is_empty());
     }
 

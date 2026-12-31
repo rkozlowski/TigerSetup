@@ -204,8 +204,10 @@ they write only under `target\`:
 - Windows services (`TigerSetup-Design.md` §5.16) against a stand-in for the
   Service Control Manager in a file, so that no test touches the services of
   the machine it runs on: the whole lifecycle, the settings an administrator
-  changed, taking a service over, a stranger's service and running dependents
-  refused before anything changes, a start that fails; and an upgrade and an
+  changed — also when a version in between declared the same value — taking a
+  service over from a script and from an installer whose uninstaller deletes
+  it, a stranger's service and running dependents
+  refused before anything changes, the old uninstaller included, a start that fails; and an upgrade and an
   uninstall interrupted at every operation and settled in both directions,
   each ending with the service as one version has it and running if it ran.
   The real Service Control Manager is the lab's service rows (§5.3).

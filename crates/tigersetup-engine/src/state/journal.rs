@@ -773,7 +773,7 @@ pub fn set_transaction_state(
 
 use crate::resource::profile::SKIPPED as PROFILE_SKIPPED;
 
-const OWNERSHIP_TABLES: [&str; 12] = [
+const OWNERSHIP_TABLES: [&str; 13] = [
     "file",
     "directory",
     "registry_key",
@@ -785,6 +785,7 @@ const OWNERSHIP_TABLES: [&str; 12] = [
     "action",
     "profile_block",
     "service",
+    "legacy_service",
     "installation_option",
 ];
 
@@ -985,7 +986,11 @@ fn record_ownership(
             }
             OpKind::AddProfileBlock | OpKind::KeepProfileBlock => {}
             OpKind::SetService | OpKind::KeepService => {
-                service.execute(params![op.target, text(&op.value_data), txn.id])?;
+                let row = crate::resource::service::ownership_row(
+                    &text(&op.value_data),
+                    op.restore_data.as_deref(),
+                );
+                service.execute(params![op.target, row, txn.id])?;
             }
             OpKind::HoldService | OpKind::ReleaseService | OpKind::DeleteService => {}
             OpKind::RunAction => {}
